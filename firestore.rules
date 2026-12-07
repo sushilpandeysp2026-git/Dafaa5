@@ -1,0 +1,317 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Primitive helpers
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    // App Owners (Primary & Co-Owner)
+    function isOwner() {
+      return isVerified() && (
+        request.auth.token.email == 'sushilpandey.sp2026@gmail.com' ||
+        request.auth.token.email == 'barshap.bp2026@gmail.com'
+      );
+    }
+
+    // Bootstrap Admin (O(1), zero DB lookup)
+    function isBootstrapAdmin() {
+      return isVerified() && request.auth.token.email == 'utshabp.upp@gmail.com';
+    }
+
+    // Dynamic & Bootstrap Admin check
+    function isAdmin() {
+      return isBootstrapAdmin() || (
+        isVerified() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function canManageStore() {
+      return isOwner() || isAdmin();
+    }
+
+    function isBootstrapMaster() {
+      return isOwner() || isBootstrapAdmin();
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidStringList(listVal, maxItems) {
+      return listVal is list &&
+        listVal.size() <= maxItems &&
+        (listVal.size() == 0 || listVal[0] is string);
+    }
+
+    function isValidMapList(listVal, maxItems) {
+      return listVal is list &&
+        listVal.size() <= maxItems &&
+        (listVal.size() == 0 || listVal[0] is map);
+    }
+
+    // Entity validator: PdfSummary
+    function isValidPdfSummary(data, summaryId) {
+      return data.keys().hasAll([
+          'docId', 'isPublic', 'pdfPath', 'pdfName', 'folderId', 'folderName',
+          'mode', 'language', 'analyzedRange', 'totalPages', 'fileSizeBytes',
+          'documentTitle', 'overview', 'keyPoints', 'importantSections',
+          'complianceAndDeadlines', 'schedulesOverview', 'inputMethod',
+          'modelUsed', 'updatedByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'docId', 'isPublic', 'pdfPath', 'pdfName', 'folderId', 'folderName',
+          'mode', 'language', 'analyzedRange', 'totalPages', 'fileSizeBytes',
+          'documentTitle', 'overview', 'keyPoints', 'importantSections',
+          'complianceAndDeadlines', 'schedulesOverview', 'inputMethod',
+          'modelUsed', 'updatedByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.docId) &&
+        data.docId == summaryId &&
+        data.isPublic is bool &&
+        isValidString(data.pdfPath, 1, 500) &&
+        isValidString(data.pdfName, 1, 300) &&
+        isValidString(data.folderId, 0, 30) &&
+        isValidString(data.folderName, 0, 200) &&
+        data.mode in ['executive', 'sections', 'compliance', 'page_range'] &&
+        data.language in ['ne', 'en', 'bilingual'] &&
+        isValidString(data.analyzedRange, 1, 150) &&
+        data.totalPages is int && data.totalPages >= 1 && data.totalPages <= 10000 &&
+        data.fileSizeBytes is int && data.fileSizeBytes >= 0 && data.fileSizeBytes <= 200000000 &&
+        isValidString(data.documentTitle, 1, 500) &&
+        isValidString(data.overview, 1, 12000) &&
+        isValidStringList(data.keyPoints, 30) &&
+        isValidMapList(data.importantSections, 40) &&
+        isValidStringList(data.complianceAndDeadlines, 40) &&
+        isValidStringList(data.schedulesOverview, 40) &&
+        data.inputMethod in ['pdf-multimodal', 'files-api', 'text-extracted'] &&
+        isValidString(data.modelUsed, 1, 100) &&
+        isValidString(data.updatedByUid, 1, 128) &&
+        data.updatedByUid == request.auth.uid &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Entity validator: DafaSummary
+    function isValidDafaSummary(data, dafaId) {
+      return data.keys().hasAll([
+          'docId', 'isPublic', 'pdfPath', 'pdfName', 'folderId',
+          'sectionId', 'titleName', 'titlePage', 'recordType',
+          'anusuchiId', 'anusuchiTitle', 'summaryNepali', 'keyObligations',
+          'modelUsed', 'updatedByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'docId', 'isPublic', 'pdfPath', 'pdfName', 'folderId',
+          'sectionId', 'titleName', 'titlePage', 'recordType',
+          'anusuchiId', 'anusuchiTitle', 'summaryNepali', 'keyObligations',
+          'modelUsed', 'updatedByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.docId) &&
+        data.docId == dafaId &&
+        data.isPublic is bool &&
+        isValidString(data.pdfPath, 1, 500) &&
+        isValidString(data.pdfName, 1, 300) &&
+        isValidString(data.folderId, 0, 30) &&
+        isValidString(data.sectionId, 0, 120) &&
+        isValidString(data.titleName, 0, 600) &&
+        isValidString(data.titlePage, 0, 30) &&
+        isValidString(data.recordType, 0, 60) &&
+        isValidString(data.anusuchiId, 0, 120) &&
+        isValidString(data.anusuchiTitle, 0, 600) &&
+        isValidString(data.summaryNepali, 1, 3000) &&
+        isValidStringList(data.keyObligations, 15) &&
+        isValidString(data.modelUsed, 1, 100) &&
+        isValidString(data.updatedByUid, 1, 128) &&
+        data.updatedByUid == request.auth.uid &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Entity validator: PdfSubmission
+    function isValidPdfSubmission(data, submissionId) {
+      return data.keys().hasAll([
+          'submissionId', 'folderId', 'folderName', 'subfolderName',
+          'pdfName', 'targetPdfPath', 'lawTitle', 'amendmentLabel',
+          'issueDateBs', 'submissionType', 'stagingId', 'fileSizeBytes',
+          'totalPages', 'status', 'submittedByUid', 'submitterDisplayName',
+          'reviewNote', 'reviewedByUid', 'repoSynced', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'submissionId', 'folderId', 'folderName', 'subfolderName',
+          'pdfName', 'targetPdfPath', 'lawTitle', 'amendmentLabel',
+          'issueDateBs', 'submissionType', 'stagingId', 'fileSizeBytes',
+          'totalPages', 'status', 'submittedByUid', 'submitterDisplayName',
+          'reviewNote', 'reviewedByUid', 'repoSynced', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.submissionId) &&
+        data.submissionId == submissionId &&
+        isValidString(data.folderId, 1, 30) &&
+        isValidString(data.folderName, 1, 200) &&
+        isValidString(data.subfolderName, 0, 200) &&
+        isValidString(data.pdfName, 5, 300) &&
+        isValidString(data.targetPdfPath, 5, 500) &&
+        isValidString(data.lawTitle, 1, 250) &&
+        isValidString(data.amendmentLabel, 1, 120) &&
+        isValidString(data.issueDateBs, 8, 20) &&
+        data.submissionType in ['new_version', 'new_pdf'] &&
+        isValidId(data.stagingId) &&
+        data.fileSizeBytes is int && data.fileSizeBytes >= 100 && data.fileSizeBytes <= 31457280 &&
+        data.totalPages is int && data.totalPages >= 1 && data.totalPages <= 5000 &&
+        data.status in ['pending', 'approved', 'rejected'] &&
+        isValidString(data.submittedByUid, 1, 128) &&
+        isValidString(data.submitterDisplayName, 0, 120) &&
+        isValidString(data.reviewNote, 0, 500) &&
+        isValidString(data.reviewedByUid, 0, 128) &&
+        data.repoSynced is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Connection probe collection (read-only ping)
+    match /test/{probeId} {
+      allow get: if isValidId(probeId) && probeId == 'connection';
+    }
+
+    // Master PDF Summaries collection (Public read, Owner/Admin-only writes)
+    match /pdf_summaries/{summaryId} {
+      allow get: if isValidId(summaryId) && (resource == null || resource.data.isPublic == true || canManageStore());
+      allow list: if resource.data.isPublic == true;
+
+      allow create: if isValidId(summaryId) &&
+        canManageStore() &&
+        isValidPdfSummary(incoming(), summaryId) &&
+        incoming().isPublic == true &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(summaryId) &&
+        canManageStore() &&
+        isValidPdfSummary(incoming(), summaryId) &&
+        incoming().docId == existing().docId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'isPublic', 'folderId', 'folderName', 'analyzedRange', 'totalPages',
+          'fileSizeBytes', 'documentTitle', 'overview', 'keyPoints',
+          'importantSections', 'complianceAndDeadlines', 'schedulesOverview',
+          'inputMethod', 'modelUsed', 'updatedByUid', 'updatedAt'
+        ]);
+
+      allow delete: if isValidId(summaryId) && canManageStore();
+    }
+
+    // Master Individual Dafa / Section Summaries collection (Public read, Owner/Admin-only writes)
+    match /dafa_summaries/{dafaId} {
+      allow get: if isValidId(dafaId) && (resource == null || resource.data.isPublic == true || canManageStore());
+      allow list: if resource.data.isPublic == true;
+
+      allow create: if isValidId(dafaId) &&
+        canManageStore() &&
+        isValidDafaSummary(incoming(), dafaId) &&
+        incoming().isPublic == true &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(dafaId) &&
+        canManageStore() &&
+        isValidDafaSummary(incoming(), dafaId) &&
+        incoming().docId == existing().docId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'isPublic', 'titleName', 'titlePage', 'recordType',
+          'anusuchiId', 'anusuchiTitle', 'summaryNepali',
+          'keyObligations', 'modelUsed', 'updatedByUid', 'updatedAt'
+        ]);
+
+      allow delete: if isValidId(dafaId) && canManageStore();
+    }
+
+    // User PDF Submissions Queue (Verified user creates pending; Owner/Admin approves/rejects; Approved public read)
+    match /pdf_submissions/{submissionId} {
+      allow get: if isValidId(submissionId) && (
+        canManageStore() ||
+        (resource != null && resource.data.status == 'approved') ||
+        (isVerified() && resource != null && resource.data.submittedByUid == request.auth.uid)
+      );
+
+      allow list: if resource.data.status == 'approved' ||
+        isBootstrapMaster() ||
+        (isVerified() && resource.data.submittedByUid == request.auth.uid);
+
+      allow create: if isValidId(submissionId) &&
+        isVerified() &&
+        isValidPdfSubmission(incoming(), submissionId) &&
+        incoming().submittedByUid == request.auth.uid &&
+        incoming().status == 'pending' &&
+        incoming().reviewedByUid == '' &&
+        incoming().repoSynced == false &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(submissionId) &&
+        canManageStore() &&
+        isValidPdfSubmission(incoming(), submissionId) &&
+        existing().status == 'pending' &&
+        incoming().status in ['approved', 'rejected'] &&
+        incoming().submissionId == existing().submissionId &&
+        incoming().submittedByUid == existing().submittedByUid &&
+        incoming().stagingId == existing().stagingId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().reviewedByUid == request.auth.uid &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'submissionType', 'folderId', 'folderName', 'subfolderName',
+          'pdfName', 'targetPdfPath', 'reviewNote', 'reviewedByUid',
+          'repoSynced', 'updatedAt'
+        ]);
+
+      allow delete: if isValidId(submissionId) && canManageStore();
+    }
+
+    // Trusted Admin Allowlist (managed strictly by Owner or Admin)
+    match /admins/{adminUid} {
+      allow get: if isValidId(adminUid) && (canManageStore() || (isVerified() && request.auth.uid == adminUid));
+      allow list: if isBootstrapMaster() && resource.data.uid is string;
+      allow create: if isValidId(adminUid) &&
+        canManageStore() &&
+        incoming().keys().hasAll(['uid', 'email', 'createdAt']) &&
+        incoming().keys().hasOnly(['uid', 'email', 'createdAt']) &&
+        incoming().uid == adminUid &&
+        isValidString(incoming().email, 3, 254) &&
+        incoming().createdAt == request.time;
+      allow update: if isValidId(adminUid) &&
+        canManageStore() &&
+        incoming().keys().hasAll(['uid', 'email', 'createdAt']) &&
+        incoming().keys().hasOnly(['uid', 'email', 'createdAt']) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        isValidString(incoming().email, 3, 254) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['email']);
+      allow delete: if isValidId(adminUid) && canManageStore();
+    }
+  }
+}

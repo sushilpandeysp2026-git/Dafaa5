@@ -1,0 +1,78 @@
+@import "tailwindcss";
+
+@layer base {
+  html, body {
+    font-family: 'Mukta', 'Noto Sans Devanagari', 'Kalimati', 'Mangal', 'Tiro Devanagari Hindi', sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+    font-feature-settings: "kern" 1, "liga" 1, "calt" 1;
+  }
+
+  /* Keep table column headers on a single clean line and body text readable */
+  th {
+    white-space: nowrap;
+    word-break: normal;
+  }
+
+  td {
+    font-feature-settings: "kern" 1, "liga" 1;
+    word-break: break-word;
+  }
+}
+
+/* Per-window scoped font scaling: scales ONLY inside its .font-scale-scope container */
+.font-scale-scope {
+  --win-font-scale: 1;
+  --text-xs: calc(0.75rem * var(--win-font-scale, 1));
+  --text-sm: calc(0.875rem * var(--win-font-scale, 1));
+  --text-base: calc(1rem * var(--win-font-scale, 1));
+  --text-lg: calc(1.125rem * var(--win-font-scale, 1));
+  --text-xl: calc(1.25rem * var(--win-font-scale, 1));
+  --text-2xl: calc(1.5rem * var(--win-font-scale, 1));
+  --text-3xl: calc(1.875rem * var(--win-font-scale, 1));
+  --text-4xl: calc(2.25rem * var(--win-font-scale, 1));
+  font-size: calc(1rem * var(--win-font-scale, 1));
+}
+
+.font-scale-scope .text-\[9px\] {
+  font-size: calc(9px * var(--win-font-scale, 1));
+}
+
+.font-scale-scope .text-\[10px\] {
+  font-size: calc(10px * var(--win-font-scale, 1));
+}
+
+.font-scale-scope .text-\[11px\] {
+  font-size: calc(11px * var(--win-font-scale, 1));
+}
+
+.font-scale-scope .text-\[12px\] {
+  font-size: calc(12px * var(--win-font-scale, 1));
+}
+
+.font-scale-scope .text-\[13px\] {
+  font-size: calc(13px * var(--win-font-scale, 1));
+}
+
+.font-scale-scope .text-\[13\.5px\] {
+  font-size: calc(13.5px * var(--win-font-scale, 1));
+}
+
+.font-scale-scope .text-\[14px\] {
+  font-size: calc(14px * var(--win-font-scale, 1));
+}
+
+.font-scale-scope .text-\[15px\] {
+  font-size: calc(15px * var(--win-font-scale, 1));
+}
+
+.font-scale-scope .text-\[16px\] {
+  font-size: calc(16px * var(--win-font-scale, 1));
+}
+
+/* Keep the A+ / A- control pill itself crisp regardless of container scale */
+.font-scale-scope .font-size-control-btn {
+  font-size: 11px !important;
+  line-height: 1 !important;
+}
