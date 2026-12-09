@@ -810,3 +810,127 @@ ${webContextBlock}
     );
   }
 }
+
+export interface ScannedHighlightLocateRequest {
+  imageBase64: string;
+  mimeType?: string;
+  highlightText: string;
+  pdfName?: string;
+  pageNumber?: number;
+  userApiKey?: string;
+  preferredModel?: string;
+  preferredVertexai?: boolean;
+  allowServerKey?: boolean;
+}
+
+export interface ScannedHighlightLocateResponse {
+  found: boolean;
+  box2d?: [number, number, number, number];
+  matchedText?: string;
+  modelUsed: string;
+}
+
+export async function locatePdfHighlightInScannedPage(
+  req: ScannedHighlightLocateRequest
+): Promise<ScannedHighlightLocateResponse> {
+  const cleanTarget = String(req.highlightText || '').trim();
+  if (!cleanTarget || !req.imageBase64) {
+    return { found: false, modelUsed: 'none' };
+  }
+
+  const rawBuf = decodeBase64Clean(req.imageBase64);
+  if (rawBuf.length < 256 || rawBuf.length > 6 * 1024 * 1024) {
+    return { found: false, modelUsed: 'size-guard' };
+  }
+
+  const safeMime =
+    req.mimeType && /^image\/(jpeg|jpg|png|webp)$/i.test(req.mimeType)
+      ? req.mimeType
+      : 'image/jpeg';
+
+  const responseSchema = {
+    type: Type.OBJECT,
+    properties: {
+      found: { type: Type.BOOLEAN },
+      matchedText: { type: Type.STRING },
+      box_2d: {
+        type: Type.ARRAY,
+        items: { type: Type.NUMBER },
+      },
+    },
+    required: ['found'],
+  };
+
+  const promptText = `You are inspecting a scanned Nepali legal PDF page image (${req.pdfName || 'PDF'}, page ${req.pageNumber || 1}).
+Target section / heading to locate: "${cleanTarget}"
+
+Instructions:
+1. Scan the page carefully for the exact matching section/rule/schedule number and/or heading title matching "${cleanTarget}" (Devanagari numerals ०-९ and ASCII 0-9 are equivalent, e.g., "३४" == "34").
+2. If found on this page, set "found": true, set "matchedText" to the heading text visible on the page, and set "box_2d" to [ymin, xmin, ymax, xmax] normalized in integer coordinates 0..1000 relative to the image.
+3. Wrap ONLY the section number and heading title up to its colon (ः or :) or end of heading line — do NOT wrap the whole body paragraph underneath.
+4. Ignore page headers/footers or passing mentions in another section's sentence if the actual section heading exists.
+5. If this target heading does NOT appear on this page image, return { "found": false }.`;
+
+  try {
+    const { data: parsed, modelUsed } = await runWithUserOrServerFreeKey({
+      userApiKey: req.userApiKey,
+      preferredModel: sanitizeAllowedModel(req.preferredModel) || FAST_FREE_MODEL,
+      preferredVertexai: req.preferredVertexai,
+      allowServerKey: req.allowServerKey,
+      runner: async (client, model) => {
+        const resp = await client.models.generateContent({
+          model,
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  inlineData: {
+                    data: rawBuf.toString('base64'),
+                    mimeType: safeMime,
+                  },
+                },
+                { text: promptText },
+              ],
+            },
+          ],
+          config: {
+            responseMimeType: 'application/json',
+            responseSchema,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+          },
+        });
+        return JSON.parse(resp.text || '{}');
+      },
+    });
+
+    const box = Array.isArray(parsed?.box_2d) ? parsed.box_2d.map(Number) : [];
+    if (
+      parsed?.found === true &&
+      box.length === 4 &&
+      box.every((n: number) => Number.isFinite(n))
+    ) {
+      const ymin = Math.max(0, Math.min(990, box[0]));
+      const xmin = Math.max(0, Math.min(990, box[1]));
+      const ymax = Math.max(ymin + 6, Math.min(1000, box[2]));
+      const xmax = Math.max(xmin + 12, Math.min(1000, box[3]));
+      return {
+        found: true,
+        box2d: [ymin, xmin, ymax, xmax],
+        matchedText: String(parsed?.matchedText || cleanTarget).trim(),
+        modelUsed,
+      };
+    }
+
+    return {
+      found: false,
+      modelUsed,
+    };
+  } catch {
+    return {
+      found: false,
+      modelUsed: 'error-fallback',
+    };
+  }
+}
+

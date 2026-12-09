@@ -20,6 +20,8 @@ import { toGitHubRawUrl, getPdfCandidateUrls, toStaticPdfUrl } from '../utils/ur
 import { formatDualPageLabel } from '../utils/pdfPageMap';
 import { toDeva } from '../utils/markdownUtils';
 import type { OrdinanceSectionAmendment } from '../utils/ordinanceMatcher';
+import { safeFetchJson } from '../utils/safeFetchJson';
+import { getFirebaseAuthHeaders, useUserGeminiKeySession } from '../utils/userGeminiKeySession';
 import {
   devaToAsciiDigits,
   stripZeroWidth,
@@ -228,6 +230,64 @@ function locateOrdinanceBlocksOnLines(
   return { strikeSpans, overlays };
 }
 
+function drawHighlightBoxes(
+  ctx: CanvasRenderingContext2D,
+  boxes: Array<{ x: number; y: number; w: number; h: number }>
+): number | null {
+  if (!boxes || boxes.length === 0) return null;
+  let firstTop: number | null = null;
+  ctx.save();
+  ctx.fillStyle = 'rgba(239, 68, 68, 0.24)';
+  ctx.strokeStyle = 'rgba(220, 38, 38, 0.98)';
+  ctx.lineWidth = 2.5;
+  for (const box of boxes) {
+    ctx.fillRect(box.x, box.y, box.w, box.h);
+    ctx.strokeRect(box.x, box.y, box.w, box.h);
+    // Bold left margin crimson bar for unmistakable direct dafa focus
+    ctx.fillStyle = 'rgba(220, 38, 38, 0.98)';
+    ctx.fillRect(Math.max(0, box.x - 4), box.y, 4, box.h);
+    ctx.fillStyle = 'rgba(239, 68, 68, 0.24)';
+    if (firstTop === null || box.y < firstTop) {
+      firstTop = box.y;
+    }
+  }
+  ctx.restore();
+  return firstTop;
+}
+
+function snapshotCanvasForLocate(sourceCanvas: HTMLCanvasElement): string | null {
+  if (!sourceCanvas || sourceCanvas.width <= 0 || sourceCanvas.height <= 0) return null;
+  const maxWidth = 960;
+  const ratio = sourceCanvas.width > maxWidth ? maxWidth / sourceCanvas.width : 1;
+  const w = Math.max(120, Math.round(sourceCanvas.width * ratio));
+  const h = Math.max(120, Math.round(sourceCanvas.height * ratio));
+  const snap = document.createElement('canvas');
+  snap.width = w;
+  snap.height = h;
+  const sCtx = snap.getContext('2d', { alpha: false });
+  if (!sCtx) return null;
+  sCtx.fillStyle = '#ffffff';
+  sCtx.fillRect(0, 0, w, h);
+  sCtx.drawImage(sourceCanvas, 0, 0, w, h);
+  const dataUrl = snap.toDataURL('image/jpeg', 0.82);
+  snap.width = 0;
+  snap.height = 0;
+  return dataUrl;
+}
+
+function box2dToCanvasBox(
+  box2d: [number, number, number, number],
+  logicalWidth: number,
+  logicalHeight: number
+): { x: number; y: number; w: number; h: number } {
+  const [ymin, xmin, ymax, xmax] = box2d;
+  const x = Math.max(0, (xmin / 1000) * logicalWidth - 4);
+  const y = Math.max(0, (ymin / 1000) * logicalHeight - 3);
+  const w = Math.max(28, ((xmax - xmin) / 1000) * logicalWidth + 8);
+  const h = Math.max(16, ((ymax - ymin) / 1000) * logicalHeight + 6);
+  return { x, y, w, h };
+}
+
 export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
   pdfPath,
   page,
@@ -265,9 +325,20 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
   const pageTextCacheRef = useRef<
     Map<number, { rawItems: any[]; styles: Record<string, any> }>
   >(new Map());
+  const scannedHighlightCacheRef = useRef<
+    Map<
+      string,
+      {
+        found: boolean;
+        box2d?: [number, number, number, number];
+        matchedText?: string;
+      }
+    >
+  >(new Map());
   const prewarmTimerRef = useRef<number | null>(null);
   const onHighlightMatchRef = useRef(onHighlightMatch);
   onHighlightMatchRef.current = onHighlightMatch;
+  const { userApiKey, verifiedMeta } = useUserGeminiKeySession();
   const onNumPagesRef = useRef(onNumPages);
   onNumPagesRef.current = onNumPages;
   const onPageChangeRef = useRef(onPageChange);
@@ -299,6 +370,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
   const [viewerMode, setViewerMode] = useState<'canvas' | 'iframe'>('canvas');
   const [loadingDoc, setLoadingDoc] = useState<boolean>(true);
   const [renderingPage, setRenderingPage] = useState<boolean>(false);
+  const [locatingHighlight, setLocatingHighlight] = useState<boolean>(false);
   const [totalPages, setTotalPages] = useState<number>(0);
   const [errorMsg, setErrorMsg] = useState<string>('');
   const [zoomScale, setZoomScale] = useState<number>(1); // 1 = fit portrait page cleanly
@@ -755,16 +827,18 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
       const baseViewport = pdfPage.getViewport({ scale: 1 });
       const hasWordReplaceBar = ordinanceAmendments.some(a => a.actionType === 'word_replace');
       const extraHeaderReserve = hasWordReplaceBar ? 30 : 0;
-      const availWidth = Math.max(160, rawContainerWidth - padX - 8);
+      const isPcScreen =
+        typeof window !== 'undefined' ? window.innerWidth >= 768 : rawContainerWidth >= 640;
+      const availWidth = Math.max(160, rawContainerWidth - padX - (isPcScreen ? 8 : 2));
       const availHeight =
         rawContainerHeight > 0
-          ? Math.max(120, rawContainerHeight - padY - 8 - extraHeaderReserve)
+          ? Math.max(120, rawContainerHeight - padY - (isPcScreen ? 8 : 2) - extraHeaderReserve)
           : 0;
-      const isPcScreen =
-        typeof window !== 'undefined' ? window.innerWidth >= 768 : availWidth >= 640;
+      // Default to edge-to-edge 'width' fit on both PC (landscape) and Mobile (portrait) when not compact,
+      // eliminating giant empty side/top gaps while keeping full-page fit one click away.
       const effectiveFitMode: 'page' | 'width' =
         fitMode === 'auto'
-          ? isPcScreen && !compact
+          ? !compact
             ? 'width'
             : 'page'
           : fitMode;
@@ -994,22 +1068,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
               }
 
               if (boxesToDraw.length > 0 && ctx) {
-                ctx.save();
-                ctx.fillStyle = 'rgba(239, 68, 68, 0.24)';
-                ctx.strokeStyle = 'rgba(220, 38, 38, 0.98)';
-                ctx.lineWidth = 2.5;
-                for (const box of boxesToDraw) {
-                  ctx.fillRect(box.x, box.y, box.w, box.h);
-                  ctx.strokeRect(box.x, box.y, box.w, box.h);
-                  // Bold left margin crimson bar for unmistakable direct dafa focus
-                  ctx.fillStyle = 'rgba(220, 38, 38, 0.98)';
-                  ctx.fillRect(Math.max(0, box.x - 4), box.y, 4, box.h);
-                  ctx.fillStyle = 'rgba(239, 68, 68, 0.24)';
-                  if (firstHighlightTop === null || box.y < firstHighlightTop) {
-                    firstHighlightTop = box.y;
-                  }
-                }
-                ctx.restore();
+                firstHighlightTop = drawHighlightBoxes(ctx, boxesToDraw);
                 didHighlightOnCanvas = true;
                 matchedLineRawText = bestLine.rawText;
               }
@@ -1053,6 +1112,101 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                     onPageChangeRef.current?.(candidate);
                     break;
                   }
+                }
+              }
+            }
+
+            // 3. Scanned Image / Zero-Text PDF Highlighting via fast Gemini Vision (with per-page cache)
+            if (!didHighlightOnCanvas && (rawItems.length === 0 || isScannedPage)) {
+              const scanKey = `${pdfPath}::${safePage}::${highlightText || ''}`;
+              const cachedScan = scannedHighlightCacheRef.current.get(scanKey);
+              if (cachedScan) {
+                if (cachedScan.found && cachedScan.box2d && ctx) {
+                  const scanBox = box2dToCanvasBox(cachedScan.box2d, viewport.width, viewport.height);
+                  firstHighlightTop = drawHighlightBoxes(ctx, [scanBox]);
+                  didHighlightOnCanvas = true;
+                  matchedLineRawText = cachedScan.matchedText || highlightText || '';
+                }
+              } else {
+                const cleanBmp = pageRenderCacheRef.current.get(safePage)?.offscreenCanvas;
+                const snapDataUrl = cleanBmp ? snapshotCanvasForLocate(cleanBmp) : null;
+                if (snapDataUrl) {
+                  setLocatingHighlight(true);
+                  void (async () => {
+                    try {
+                      const authHeaders = await getFirebaseAuthHeaders();
+                      const { ok, data } = await safeFetchJson('/api/gemini/locate-highlight', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json', ...authHeaders },
+                        body: JSON.stringify({
+                          imageBase64: snapDataUrl,
+                          mimeType: 'image/jpeg',
+                          highlightText: highlightText || '',
+                          pdfName: title || pdfPath,
+                          pageNumber: safePage,
+                          userApiKey: userApiKey || undefined,
+                          preferredModel: verifiedMeta.model,
+                          preferredVertexai: verifiedMeta.vertexai,
+                        }),
+                      });
+                      const found = Boolean(ok && data?.success && data?.found && Array.isArray(data?.box2d) && data.box2d.length === 4);
+                      const cachedResult = found
+                        ? {
+                            found: true,
+                            box2d: data.box2d as [number, number, number, number],
+                            matchedText: String(data.matchedText || highlightText || '').trim(),
+                          }
+                        : { found: false };
+                      scannedHighlightCacheRef.current.set(scanKey, cachedResult);
+
+                      if (
+                        cachedResult.found &&
+                        cachedResult.box2d &&
+                        mySeq === renderSeqRef.current &&
+                        pdfDocRef.current === doc &&
+                        canvasRef.current
+                      ) {
+                        const liveBmp = pageRenderCacheRef.current.get(safePage);
+                        const liveCtx = canvasRef.current.getContext('2d', { alpha: false });
+                        if (liveBmp && liveCtx) {
+                          liveCtx.setTransform(1, 0, 0, 1, 0, 0);
+                          liveCtx.drawImage(liveBmp.offscreenCanvas, 0, 0);
+                          liveCtx.setTransform(liveBmp.dpr, 0, 0, liveBmp.dpr, 0, 0);
+                          const logicalW = liveBmp.width / liveBmp.dpr;
+                          const logicalH = liveBmp.height / liveBmp.dpr;
+                          const scanBox = box2dToCanvasBox(cachedResult.box2d, logicalW, logicalH);
+                          const topPx = drawHighlightBoxes(liveCtx, [scanBox]);
+
+                          const contEl = containerRef.current;
+                          if (contEl && topPx !== null && !userTouchedScrollRef.current) {
+                            const overflowsV = contEl.scrollHeight > contEl.clientHeight + 6;
+                            if (overflowsV) {
+                              autoScrolledKeyRef.current = `${pdfPath}::${safePage}::${highlightText || ''}`;
+                              contEl.scrollTo({
+                                top: Math.max(0, topPx - contEl.clientHeight * 0.25),
+                                behavior: 'smooth',
+                              });
+                            }
+                          }
+
+                          onHighlightMatchRef.current?.({
+                            matched: true,
+                            isScannedPage: true,
+                            pdfPath,
+                            page: safePage,
+                            highlightText: highlightText || '',
+                            matchedLineText: cachedResult.matchedText,
+                          });
+                        }
+                      }
+                    } catch {
+                      // Non-fatal fallback
+                    } finally {
+                      if (mySeq === renderSeqRef.current) {
+                        setLocatingHighlight(false);
+                      }
+                    }
+                  })();
                 }
               }
             }
@@ -1172,9 +1326,10 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
         setRenderingPage(false);
       }
     }
-  }, [pdfPath, page, loadingDoc, suspended, viewerMode, containerSize, compact, zoomScale, fitMode, highlightText, ordinanceAmendments]);
+  }, [pdfPath, page, loadingDoc, suspended, viewerMode, containerSize, compact, zoomScale, fitMode, highlightText, ordinanceAmendments, title, userApiKey, verifiedMeta.model, verifiedMeta.vertexai]);
 
   useEffect(() => {
+    setLocatingHighlight(false);
     onHighlightMatchRef.current?.({
       matched: false,
       pdfPath,
@@ -1319,7 +1474,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                     ? window.innerWidth >= 768
                     : containerSize.width >= 640;
                 const curMode: 'page' | 'width' =
-                  fitMode === 'auto' ? (isPcScreen && !compact ? 'width' : 'page') : fitMode;
+                  fitMode === 'auto' ? (!compact ? 'width' : 'page') : fitMode;
                 return (
                   <button
                     type="button"
@@ -1329,9 +1484,13 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                       userTouchedScrollRef.current = false;
                     }}
                     className="inline-flex items-center px-1.5 sm:px-2 py-0.5 rounded bg-indigo-800/80 hover:bg-indigo-700 text-indigo-100 border border-indigo-600/60 font-semibold cursor-pointer shrink-0 text-[10px] sm:text-[11px]"
-                    title="PC मा ल्यान्डस्केप (चौडाइ फिट) र मोबाइलमा पोर्ट्रेट (पूर्ण पृष्ठ) दृश्य बदल्नुहोस्"
+                    title="चौडाइ फिट (PC ल्यान्डस्केप / मोबाइल पोर्ट्रेट) र पूर्ण पृष्ठ दृश्य बदल्नुहोस्"
                   >
-                    {curMode === 'page' ? 'पोर्ट्रेट पृष्ठ' : 'ल्यान्डस्केप फिट'}
+                    {curMode === 'page'
+                      ? 'पूर्ण पृष्ठ'
+                      : isPcScreen
+                      ? 'ल्यान्डस्केप फिट'
+                      : 'पोर्ट्रेट फिट'}
                   </button>
                 );
               })()}
@@ -1445,14 +1604,18 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
               }
             }}
             className={`flex-1 overflow-auto overscroll-contain ${
-              compact ? 'p-1.5 sm:p-2' : 'p-2 sm:p-3'
+              compact ? 'p-0.5 sm:p-2' : 'p-0.5 sm:p-3'
             } flex flex-col relative`}
           >
-            {(loadingDoc || renderingPage) && !errorMsg && (
-              <div className="absolute top-2 left-1/2 -translate-x-1/2 z-20 pointer-events-none inline-flex items-center gap-2 px-2.5 py-1 rounded-lg bg-slate-950/90 border border-slate-700 text-[11px] sm:text-xs text-slate-200 shadow-lg w-fit">
-                <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-400" />
-                <span>
-                  {loadingDoc ? 'PDF कागजात लोड हुँदैछ...' : `पृष्ठ ${toDeva(page)} रेन्डर हुँदैछ...`}
+            {(loadingDoc || renderingPage || locatingHighlight) && !errorMsg && (
+              <div className="absolute top-2 left-1/2 -translate-x-1/2 z-20 pointer-events-none inline-flex items-center gap-2 px-2.5 py-1 rounded-lg bg-slate-950/90 border border-slate-700 text-[11px] sm:text-xs text-slate-200 shadow-lg w-fit max-w-[92%] truncate">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-400 shrink-0" />
+                <span className="truncate">
+                  {loadingDoc
+                    ? 'PDF कागजात लोड हुँदैछ...'
+                    : renderingPage
+                    ? `पृष्ठ ${toDeva(page)} रेन्डर हुँदैछ...`
+                    : `स्क्यान पृष्ठमा "${highlightText || 'दफा'}" खोजिँदैछ...`}
                 </span>
               </div>
             )}
@@ -1514,7 +1677,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                 </div>
               </div>
             ) : (
-              <div className="relative w-fit max-w-none my-auto mx-auto">
+              <div className="relative w-fit max-w-none mx-auto mb-auto">
                 <div className="relative w-fit mx-auto">
                   {/* Persistent Canvas (supports 2-finger pinch zoom + double-tap touch-point zoom + native pan) */}
                   <canvas

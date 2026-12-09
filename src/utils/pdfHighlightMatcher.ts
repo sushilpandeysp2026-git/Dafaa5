@@ -187,10 +187,16 @@ function extractLeadingLineSectionId(rawLine: string): string {
   if (anuMatch) return anuMatch[1];
 
   const m = compactDigits.match(
-    /^(?:दफा|धारा|नियम|निर्देशन)?\s*([0-9]{1,3})\s*([क-ह]?)\s*(?:\([0-9क-ह]+\))?\s*[.:ः\uF03A।–-]/
+    /^(?:दफा|धारा|नियम|निर्देशन)?\s*\(?\s*([0-9]{1,3})\s*([क-ह]?)\s*\)?\s*(?:\([0-9क-ह]+\))?\s*[.:ः\uF03A।–-]/
   );
   if (m) {
     return `${m[1]}${m[2] || ''}`;
+  }
+  const spaceColonMatch = compactDigits.match(
+    /^(?:दफा|धारा|नियम|निर्देशन)?\s*([0-9]{1,3})\s*([क-ह]?)\s+[^\d()]{2,80}[:ः\uF03A]/
+  );
+  if (spaceColonMatch) {
+    return `${spaceColonMatch[1]}${spaceColonMatch[2] || ''}`;
   }
   return '';
 }

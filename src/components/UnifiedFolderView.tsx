@@ -1425,15 +1425,19 @@ export const UnifiedFolderView: React.FC<UnifiedFolderViewProps> = ({
                       >
                         <div className="flex items-center justify-center gap-1">
                           <button
-                            onClick={() =>
-                              onOpenPdf(
-                                row.pdf_path,
-                                row.anusuchi_print_page || row.title_page || '1',
-                                [getDisplaySectionId(row), getDisplaySectionTitle(row)].filter(Boolean).join(' ') ||
-                                  [formatAnusuchiIdOnly(row.anusuchi_id), row.anusuchi_title].filter(Boolean).join(' ')
-                              )
-                            }
-                            className="p-1 rounded hover:bg-slate-200 text-slate-600 hover:text-indigo-700 transition-colors"
+                            onClick={() => {
+                              const isAnu = isAnusuchiRow(row);
+                              const targetPage =
+                                (isAnu
+                                  ? row.anusuchi_print_page || row.title_page
+                                  : row.title_page || row.anusuchi_print_page) || '1';
+                              const targetHighlight = isAnu
+                                ? [formatAnusuchiIdOnly(row.anusuchi_id), row.anusuchi_title].filter(Boolean).join(' ')
+                                : [getDisplaySectionId(row), getDisplaySectionTitle(row)].filter(Boolean).join(' ') ||
+                                  [formatAnusuchiIdOnly(row.anusuchi_id), row.anusuchi_title].filter(Boolean).join(' ');
+                              onOpenPdf(row.pdf_path, targetPage, targetHighlight);
+                            }}
+                            className="p-1 rounded hover:bg-slate-200 text-slate-600 hover:text-indigo-700 transition-colors cursor-pointer"
                             title="यस पेजको PDF हेर्नुहोस्"
                           >
                             <Eye className="w-3.5 h-3.5" />

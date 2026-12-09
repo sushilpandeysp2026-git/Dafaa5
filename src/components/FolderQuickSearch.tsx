@@ -263,16 +263,19 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
     };
   }, []);
 
+  const [sabdakoshSourceFilter, setSabdakoshSourceFilter] = useState<'all' | 'bhumi' | 'brihat'>('all');
+
   const sabdakoshMatches: SabdakoshMatchResult[] = useMemo(() => {
-    const raw = (submittedQuery || query).trim();
-    if (kindFilter === 'sabdartha') {
-      return searchSabdakosh(sabdakoshEntries, raw);
-    }
-    if (!raw || raw.length < 2) return [];
-    const scored = searchSabdakosh(sabdakoshEntries, raw);
-    const strong = scored.filter(m => m.score >= 780);
-    return (strong.length > 0 ? strong : scored.filter(m => m.score >= 600)).slice(0, 3);
-  }, [sabdakoshEntries, submittedQuery, query, kindFilter]);
+    if (kindFilter !== 'sabdartha') return [];
+    const raw = query.trim();
+    const filteredEntries =
+      sabdakoshSourceFilter === 'bhumi'
+        ? sabdakoshEntries.filter(e => !String(e.id || '').startsWith('bhs_'))
+        : sabdakoshSourceFilter === 'brihat'
+        ? sabdakoshEntries.filter(e => String(e.id || '').startsWith('bhs_'))
+        : sabdakoshEntries;
+    return searchSabdakosh(filteredEntries, raw);
+  }, [sabdakoshEntries, query, kindFilter, sabdakoshSourceFilter]);
 
   const placeholder =
     FOLDER_PLACEHOLDER_EXAMPLES[folderId] ||
@@ -489,9 +492,32 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
     }
   };
 
+  const handleSelectKindFilter = (nextFilter: 'all' | 'dafa' | 'anusuchi' | 'sabdartha') => {
+    if (nextFilter === 'sabdartha') {
+      setKindFilter('sabdartha');
+      setAiError('');
+      return;
+    }
+    if (kindFilter === 'sabdartha') {
+      stopSabdakoshSpeech();
+      setSpeakingSabdakoshId(null);
+      setSubmittedQuery('');
+      setAiResult(null);
+      setAiError('');
+      setLastAiSignature('');
+    }
+    setKindFilter(nextFilter);
+  };
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = query.trim();
+    if (kindFilter === 'sabdartha') {
+      setSubmittedQuery('');
+      setAiResult(null);
+      setAiError('');
+      return;
+    }
     setSubmittedQuery(trimmed);
     setLimit(8);
     if (!trimmed) {
@@ -592,7 +618,7 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
           <div className="inline-flex items-center bg-white p-0.5 rounded-md border border-slate-200 text-[11px]">
             <button
               type="button"
-              onClick={() => setKindFilter('all')}
+              onClick={() => handleSelectKindFilter('all')}
               className={`px-2 py-1 rounded font-semibold transition-colors cursor-pointer ${
                 kindFilter === 'all' ? 'bg-slate-900 text-white' : 'text-slate-600 hover:text-slate-900'
               }`}
@@ -601,7 +627,7 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => setKindFilter('dafa')}
+              onClick={() => handleSelectKindFilter('dafa')}
               className={`px-2 py-1 rounded font-semibold transition-colors cursor-pointer ${
                 kindFilter === 'dafa' ? 'bg-indigo-600 text-white' : 'text-slate-600 hover:text-slate-900'
               }`}
@@ -610,7 +636,7 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => setKindFilter('anusuchi')}
+              onClick={() => handleSelectKindFilter('anusuchi')}
               className={`px-2 py-1 rounded font-semibold transition-colors cursor-pointer ${
                 kindFilter === 'anusuchi' ? 'bg-purple-700 text-white' : 'text-slate-600 hover:text-slate-900'
               }`}
@@ -619,10 +645,11 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => setKindFilter('sabdartha')}
+              onClick={() => handleSelectKindFilter('sabdartha')}
               className={`px-2 py-1 rounded font-semibold transition-colors cursor-pointer ${
                 kindFilter === 'sabdartha' ? 'bg-amber-600 text-white' : 'text-slate-600 hover:text-slate-900'
               }`}
+              title="नेपाली बृहत् शब्दकोश र भूमि शब्दकोशका शब्दार्थ हेर्नुहोस्"
             >
               शब्दार्थ
             </button>
@@ -631,7 +658,7 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
       </form>
 
       {/* Folder-Scoped Quick Examples (Parity with Top Search Bar) */}
-      {!hasSubmittedQuery && (
+      {kindFilter !== 'sabdartha' && !hasSubmittedQuery && (
         <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-slate-500">
           <span className="font-semibold text-slate-600">फोल्डर उदाहरण:</span>
           {quickExamples.map(ex => (
@@ -656,7 +683,7 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
       )}
 
       {/* Error / Notice */}
-      {aiError && (
+      {kindFilter !== 'sabdartha' && aiError && (
         <div className="rounded-lg bg-amber-50 border border-amber-200 px-2.5 py-1.5 text-[11px] text-amber-900 flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5">
             <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
@@ -685,7 +712,7 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
       )}
 
       {/* Loading Indicator */}
-      {aiLoading && (
+      {kindFilter !== 'sabdartha' && aiLoading && (
         <div className="rounded-lg border border-indigo-200 bg-indigo-50/70 px-3 py-2 flex items-center gap-2 text-xs font-semibold text-indigo-900">
           <RefreshCw className="w-3.5 h-3.5 animate-spin text-indigo-600 shrink-0" />
           <span>
@@ -697,7 +724,7 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
       )}
 
       {/* Compact Folder AI Result Card */}
-      {aiResult && !aiLoading && hasSubmittedQuery && (
+      {kindFilter !== 'sabdartha' && aiResult && !aiLoading && hasSubmittedQuery && (
         <div
           className={`rounded-lg border p-3 space-y-2 ${
             aiResult.mode === 'pdf-and-internet'
@@ -860,8 +887,8 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
         </div>
       )}
 
-      {/* Folder-Only Structure Matches Tray */}
-      {hasSubmittedQuery && (!aiResult || aiResult.mode === 'pdf-only' || searchResult.totalMatches > 0 || searchResult.pdfSummaryMatches.length > 0) && (
+      {/* Folder-Only Structure Matches Tray (only when not in exclusive शब्दार्थ mode) */}
+      {kindFilter !== 'sabdartha' && hasSubmittedQuery && (!aiResult || aiResult.mode === 'pdf-only' || searchResult.totalMatches > 0 || searchResult.pdfSummaryMatches.length > 0) && (
         <div className={`rounded-lg border ${s.resultAccent} bg-white/95 p-2.5 space-y-2`}>
           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
             <div className="flex items-center gap-1.5 font-semibold text-slate-800 tabular-nums flex-wrap">
@@ -1155,149 +1182,187 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
               )}
             </div>
           ) : null}
+        </div>
+      )}
 
-          {/* Matching शब्दार्थ / शब्दकोश Cards with TTS Voice Playback */}
-          {sabdakoshMatches.length > 0 && (
-            <div className="pt-2 border-t border-amber-200/80 space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                <div className="flex items-center gap-2 font-bold text-amber-950">
-                  <Book className="w-4 h-4 text-amber-600 shrink-0" />
-                  <span>
-                    भूमि तथा कानुनी शब्दार्थ:{' '}
-                    <strong className="text-amber-800">{toDevaDigits(sabdakoshMatches.length)}</strong> शब्द भेटिए
-                  </span>
-                </div>
-                <span className="text-[11px] text-slate-500">
-                  (नेपाली कानुनी शब्दकोश · आवाजमा सुन्न मिल्ने TTS)
-                </span>
+      {/* Matching शब्दार्थ / शब्दकोश Cards (strictly only when शब्दार्थ tab is clicked) */}
+      {kindFilter === 'sabdartha' && (
+        <div className="rounded-lg border border-amber-300 bg-white/95 p-3 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 font-bold text-amber-950 flex-wrap">
+              <Book className="w-4 h-4 text-amber-600 shrink-0" />
+              <span>
+                नेपाली बृहत् तथा भूमि शब्दकोश:{' '}
+                <strong className="text-amber-800">{toDevaDigits(sabdakoshMatches.length)}</strong> शब्द
+              </span>
+              <div className="inline-flex items-center bg-amber-100/70 p-0.5 rounded-lg border border-amber-200 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setSabdakoshSourceFilter('all')}
+                  className={`px-2 py-0.5 rounded font-semibold cursor-pointer ${
+                    sabdakoshSourceFilter === 'all'
+                      ? 'bg-amber-700 text-white'
+                      : 'text-amber-900 hover:bg-amber-200/60'
+                  }`}
+                >
+                  दुवै शब्दकोश
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSabdakoshSourceFilter('bhumi')}
+                  className={`px-2 py-0.5 rounded font-semibold cursor-pointer ${
+                    sabdakoshSourceFilter === 'bhumi'
+                      ? 'bg-amber-700 text-white'
+                      : 'text-amber-900 hover:bg-amber-200/60'
+                  }`}
+                >
+                  भूमि शब्दकोश
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSabdakoshSourceFilter('brihat')}
+                  className={`px-2 py-0.5 rounded font-semibold cursor-pointer ${
+                    sabdakoshSourceFilter === 'brihat'
+                      ? 'bg-amber-700 text-white'
+                      : 'text-amber-900 hover:bg-amber-200/60'
+                  }`}
+                >
+                  नेपाली बृहत् शब्दकोश
+                </button>
               </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => handleSelectKindFilter('all')}
+              className="text-[11px] text-slate-600 hover:text-slate-900 font-semibold cursor-pointer"
+            >
+              दफा खोजमा फर्कनुहोस् ✕
+            </button>
+          </div>
 
-              <div className="grid grid-cols-1 gap-2.5">
-                {sabdakoshMatches.slice(0, kindFilter === 'sabdartha' ? 40 : 3).map(({ entry, matchType }) => {
-                  const isSpeaking = speakingSabdakoshId === entry.id;
-                  return (
-                    <div
-                      key={entry.id}
-                      className={`rounded-xl border p-3 sm:p-4 space-y-2 transition-all shadow-2xs ${
-                        matchType === 'exact'
-                          ? 'border-emerald-400 bg-gradient-to-br from-emerald-50/70 via-white to-amber-50/30 ring-1 ring-emerald-200/70'
-                          : 'border-amber-300/80 bg-gradient-to-br from-amber-50/70 via-white to-amber-50/30'
-                      }`}
-                    >
-                      <div className="flex flex-wrap items-start justify-between gap-2">
-                        <div className="space-y-0.5">
-                          <div className="flex flex-wrap items-center gap-2">
-                            {matchType === 'exact' && (submittedQuery || query).trim().length > 0 && (
-                              <span className="px-2 py-0.5 rounded-md text-[10px] font-extrabold bg-emerald-600 text-white">
-                                सटीक अर्थ (Exact)
-                              </span>
-                            )}
-                            <span className="font-bold text-amber-950 text-base sm:text-lg">
-                              {entry.word}
+          {sabdakoshMatches.length > 0 ? (
+            <div className="grid grid-cols-1 gap-2.5 max-h-[420px] overflow-y-auto pr-1">
+              {sabdakoshMatches.slice(0, 40).map(({ entry, matchType }) => {
+                const isSpeaking = speakingSabdakoshId === entry.id;
+                return (
+                  <div
+                    key={entry.id}
+                    className={`rounded-xl border p-3 sm:p-4 space-y-2 transition-all shadow-2xs ${
+                      matchType === 'exact'
+                        ? 'border-emerald-400 bg-gradient-to-br from-emerald-50/70 via-white to-amber-50/30 ring-1 ring-emerald-200/70'
+                        : 'border-amber-300/80 bg-gradient-to-br from-amber-50/70 via-white to-amber-50/30'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          {matchType === 'exact' && query.trim().length > 0 && (
+                            <span className="px-2 py-0.5 rounded-md text-[10px] font-extrabold bg-emerald-600 text-white">
+                              सटीक अर्थ (Exact)
                             </span>
-                            {entry.romanized && (
-                              <span className="text-xs text-slate-500 italic">
-                                ({entry.romanized})
-                              </span>
-                            )}
-                            {entry.englishTerm && (
-                              <span className="text-xs px-2 py-0.5 rounded-md bg-amber-100 text-amber-800 font-medium">
-                                {entry.englishTerm}
-                              </span>
-                            )}
-                            {entry.category && (
-                              <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 font-medium">
-                                {entry.category}
-                              </span>
-                            )}
-                          </div>
-                          {entry.referenceLaw && (
-                            <div className="text-[11px] text-slate-600">
-                              सम्बन्धित कानुन / स्रोत: <strong className="text-slate-800">{entry.referenceLaw}</strong>
-                            </div>
+                          )}
+                          <span className="font-bold text-amber-950 text-base sm:text-lg">
+                            {entry.word}
+                          </span>
+                          {entry.romanized && (
+                            <span className="text-xs text-slate-500 italic">
+                              ({entry.romanized})
+                            </span>
+                          )}
+                          {entry.englishTerm && (
+                            <span className="text-xs px-2 py-0.5 rounded-md bg-amber-100 text-amber-800 font-medium">
+                              {entry.englishTerm}
+                            </span>
+                          )}
+                          {entry.category && (
+                            <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 font-medium">
+                              {entry.category}
+                            </span>
                           )}
                         </div>
+                        {entry.referenceLaw && (
+                          <div className="text-[11px] text-slate-600">
+                            सम्बन्धित कानुन / स्रोत: <strong className="text-slate-800">{entry.referenceLaw}</strong>
+                          </div>
+                        )}
+                      </div>
 
-                        <div className="flex items-center gap-1.5 shrink-0">
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (isSpeaking) {
+                              stopSabdakoshSpeech();
+                              setSpeakingSabdakoshId(null);
+                            } else {
+                              setSpeakingSabdakoshId(entry.id);
+                              speakSabdakoshEntry(entry, () => setSpeakingSabdakoshId(null));
+                            }
+                          }}
+                          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
+                            isSpeaking
+                              ? 'bg-rose-600 text-white animate-pulse'
+                              : 'bg-amber-600 hover:bg-amber-700 text-white'
+                          }`}
+                          title="यस शब्दको परिभाषा नेपाली आवाजमा सुन्नुहोस्"
+                        >
+                          {isSpeaking ? (
+                            <>
+                              <Square className="w-3.5 h-3.5" />
+                              <span>रोक्नुहोस्</span>
+                            </>
+                          ) : (
+                            <>
+                              <Volume2 className="w-3.5 h-3.5" />
+                              <span>आवाजमा सुन्नुहोस्</span>
+                            </>
+                          )}
+                        </button>
+
+                        {entry.page && (
                           <button
                             type="button"
                             onClick={() => {
-                              if (isSpeaking) {
-                                stopSabdakoshSpeech();
-                                setSpeakingSabdakoshId(null);
-                              } else {
-                                setSpeakingSabdakoshId(entry.id);
-                                speakSabdakoshEntry(entry, () => setSpeakingSabdakoshId(null));
-                              }
+                              const fallbackDoc =
+                                documents?.find(d =>
+                                  d.filename.includes('भूमि शब्दकोश') || d.path.includes('भूमि शब्दकोश')
+                                ) || {
+                                  path: 'pdfs/१०. कानुनी संगालो/१०.२. भूमि शब्दकोश २०७७/भूमि शब्दकोश(तेस्रो संसोधन २०७७), २०७०-१०-०१.pdf',
+                                };
+                              const targetPdfPath = entry.pdfPath || fallbackDoc.path;
+                              onOpenPdf(targetPdfPath, String(entry.page), entry.word);
                             }}
-                            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
-                              isSpeaking
-                                ? 'bg-rose-600 text-white animate-pulse'
-                                : 'bg-amber-600 hover:bg-amber-700 text-white'
-                            }`}
-                            title="यस शब्दको परिभाषा नेपाली आवाजमा सुन्नुहोस्"
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white border border-amber-300 text-amber-900 hover:bg-amber-100 text-xs font-medium cursor-pointer"
+                            title={`${entry.pdfName || 'शब्दकोश'} PDF को पृष्ठ ${entry.page} खोल्नुहोस्`}
                           >
-                            {isSpeaking ? (
-                              <>
-                                <Square className="w-3.5 h-3.5" />
-                                <span>रोक्नुहोस्</span>
-                              </>
-                            ) : (
-                              <>
-                                <Volume2 className="w-3.5 h-3.5" />
-                                <span>आवाजमा सुन्नुहोस्</span>
-                              </>
-                            )}
+                            <BookOpen className="w-3.5 h-3.5 text-amber-700" />
+                            <span>पृष्ठ {toDevaDigits(entry.page)}</span>
                           </button>
-
-                          {entry.page && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                const fallbackDoc =
-                                  documents?.find(d =>
-                                    d.filename.includes('भूमि शब्दकोश') || d.path.includes('भूमि शब्दकोश')
-                                  ) || {
-                                    path: 'pdfs/१०. कानुनी संगालो/१०.२. भूमि शब्दकोश २०७७/भूमि शब्दकोश(तेस्रो संसोधन २०७७), २०७०-१०-०१.pdf',
-                                  };
-                                const targetPdfPath = entry.pdfPath || fallbackDoc.path;
-                                onOpenPdf(targetPdfPath, String(entry.page), entry.word);
-                              }}
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white border border-amber-300 text-amber-900 hover:bg-amber-100 text-xs font-medium cursor-pointer"
-                              title={`${entry.pdfName || 'शब्दकोश'} PDF को पृष्ठ ${entry.page} खोल्नुहोस्`}
-                            >
-                              <BookOpen className="w-3.5 h-3.5 text-amber-700" />
-                              <span>पृष्ठ {toDevaDigits(entry.page)}</span>
-                            </button>
-                          )}
-                        </div>
+                        )}
                       </div>
-
-                      <div className="text-xs sm:text-sm text-slate-800 leading-relaxed bg-white/80 p-2.5 rounded-lg border border-amber-200/60">
-                        {entry.meaningNepali}
-                      </div>
-
-                      {Array.isArray(entry.examples) && entry.examples.length > 0 && (
-                        <div className="text-[11px] text-slate-600 space-y-0.5 pt-1">
-                          <span className="font-semibold text-slate-700">उदाहरण / प्रयोग:</span>
-                          <ul className="list-disc list-inside space-y-0.5 text-slate-600 pl-1">
-                            {entry.examples.map((ex, i) => (
-                              <li key={i}>{ex}</li>
-                            ))}
-                          </ul>
-                        </div>
-                      )}
                     </div>
-                  );
-                })}
-              </div>
-            </div>
-          )}
 
-          {/* When kindFilter is 'sabdartha' and no words matched */}
-          {kindFilter === 'sabdartha' && sabdakoshMatches.length === 0 && (
+                    <div className="text-xs sm:text-sm text-slate-800 leading-relaxed bg-white/80 p-2.5 rounded-lg border border-amber-200/60">
+                      {entry.meaningNepali}
+                    </div>
+
+                    {Array.isArray(entry.examples) && entry.examples.length > 0 && (
+                      <div className="text-[11px] text-slate-600 space-y-0.5 pt-1">
+                        <span className="font-semibold text-slate-700">उदाहरण / प्रयोग:</span>
+                        <ul className="list-disc list-inside space-y-0.5 text-slate-600 pl-1">
+                          {entry.examples.map((ex, i) => (
+                            <li key={i}>{ex}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
             <div className="rounded-lg bg-amber-50 border border-amber-200 p-4 text-center text-xs text-amber-900">
-              “{submittedQuery || query}” शब्दकोशमा फेला परेन। कृपया हिज्जे जाँच्नुहोस् वा एडमिन फोल्डरबाट नयाँ शब्दहरू थप्नुहोस्।
+              “{query.trim() || 'शब्द'}” शब्दकोशमा फेला परेन। कृपया हिज्जे जाँच्नुहोस् वा अर्को शब्द टाइप गर्नुहोस्।
             </div>
           )}
         </div>

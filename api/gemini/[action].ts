@@ -17,6 +17,7 @@ import {
 import {
   analyzeUploadedDocumentForLaws,
   generateStructuredLegalReport,
+  locatePdfHighlightInScannedPage,
 } from '../../src/services/geminiReportAnalyzerService.js';
 import { getGeminiPoolStatus } from '../../src/services/geminiKeyPool.js';
 import {
@@ -329,6 +330,21 @@ export default async function handler(req: any, res: any) {
         allowServerKey: creds.allowServerKey,
       });
       return res.status(200).json({ success: true, report });
+    }
+
+    if (action === 'locate-highlight') {
+      const result = await locatePdfHighlightInScannedPage({
+        imageBase64: String(body.imageBase64 || ''),
+        mimeType: body.mimeType ? String(body.mimeType) : 'image/jpeg',
+        highlightText: String(body.highlightText || ''),
+        pdfName: body.pdfName ? String(body.pdfName) : undefined,
+        pageNumber: body.pageNumber ? Number(body.pageNumber) : undefined,
+        userApiKey: creds.userApiKey,
+        preferredModel: creds.preferredModel,
+        preferredVertexai: creds.preferredVertexai,
+        allowServerKey: creds.allowServerKey,
+      });
+      return res.status(200).json({ success: true, ...result });
     }
 
     if (action === 'folder11-research') {

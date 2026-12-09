@@ -48,6 +48,7 @@ import {
 import {
   analyzeUploadedDocumentForLaws,
   generateStructuredLegalReport,
+  locatePdfHighlightInScannedPage,
 } from './src/services/geminiReportAnalyzerService.js';
 import { resolvePdfForProxy } from './src/services/pdfResolver.js';
 import { extractPdfPageTextForCompare } from './src/services/pdfPageTextService.js';
@@ -360,6 +361,28 @@ app.post('/api/gemini/generate-report', express.json({ limit: '4mb' }), async (r
     res.json({ success: true, report });
   } catch (err: any) {
     sendGeminiErrorJson(res, err, 'कानुनी रिपोर्ट तयार गर्न असफल भयो।');
+  }
+});
+
+// Scanned PDF page highlight locator via fast free-tier Gemini Vision
+app.post('/api/gemini/locate-highlight', express.json({ limit: '4mb' }), async (req, res) => {
+  try {
+    const body = req.body || {};
+    const creds = await resolveUserGeminiCredentials(req, body, true);
+    const result = await locatePdfHighlightInScannedPage({
+      imageBase64: String(body.imageBase64 || ''),
+      mimeType: body.mimeType ? String(body.mimeType) : 'image/jpeg',
+      highlightText: String(body.highlightText || ''),
+      pdfName: body.pdfName ? String(body.pdfName) : undefined,
+      pageNumber: body.pageNumber ? Number(body.pageNumber) : undefined,
+      userApiKey: creds.userApiKey,
+      preferredModel: creds.preferredModel,
+      preferredVertexai: creds.preferredVertexai,
+      allowServerKey: creds.allowServerKey,
+    });
+    res.json({ success: true, ...result });
+  } catch (err: any) {
+    sendGeminiErrorJson(res, err, 'स्क्यान पृष्ठमा दफा खोज्न सकिएन।');
   }
 });
 

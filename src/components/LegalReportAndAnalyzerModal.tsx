@@ -1394,7 +1394,13 @@ export const LegalReportAndAnalyzerModal: React.FC<LegalReportAndAnalyzerModalPr
                                 </div>
                                 <button
                                   type="button"
-                                  onClick={() => onOpenPdf(row.pdf_path, String(pg), secId)}
+                                  onClick={() =>
+                                    onOpenPdf(
+                                      row.pdf_path,
+                                      String(pg),
+                                      [secId, secTitle].filter(Boolean).join(' ')
+                                    )
+                                  }
                                   className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white text-[10px] font-bold shrink-0 cursor-pointer"
                                 >
                                   <Eye className="w-3 h-3" />
