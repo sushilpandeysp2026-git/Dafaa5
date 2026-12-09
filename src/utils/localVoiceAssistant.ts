@@ -39,6 +39,12 @@ import {
   cleanSpokenNepali,
   isConstitutionDocument,
 } from './cleanSpokenNepali';
+import {
+  clearStoredVoiceMemory,
+  extractMemorySignalsFromTranscript,
+  getStoredVoiceMemory,
+  saveStoredVoiceMemory,
+} from './voiceMemory';
 
 export interface LocalPortalKnowledgeBase {
   allRows: LegalRow[];
@@ -980,6 +986,93 @@ export async function resolveLocalVoiceCommand(params: {
           : 'हाल खुलेको PDF भ्युअर बन्द गरिएको छ।',
       displayText:
         lang === 'en' ? 'Closed the PDF viewer.' : 'PDF भ्युअर बन्द गरियो।',
+    };
+  }
+
+  // 1a. Persistent User Voice Memory commands (clear / recall / resume last PDF / remember note)
+  if (/(?:मेरो\s*)?(?:स्मृति|मेमोरी)\s*(?:मेटाऊ|हटाऊ|सफा\s*गर|खाली\s*गर|clear|reset|delete)/i.test(transcript)) {
+    clearStoredVoiceMemory();
+    const msg =
+      lang === 'en'
+        ? 'Your saved voice assistant memory has been cleared.'
+        : 'तपाईंको आवाज सहायकको सुरक्षित स्मृति सफा गरिएको छ।';
+    return {
+      action: 'ask_question',
+      params: { question: transcript, language: lang },
+      spokenReply: msg,
+      displayText: msg,
+    };
+  }
+
+  if (/(?:अघिल्लो|पहिलेको|अन्तिम)\s*(?:pdf|फाइल|दस्तावेज|कागजात)\s*(?:फेरि\s*)?(?:खोल|देखाऊ|open|resume)/i.test(transcript)) {
+    const mem = getStoredVoiceMemory();
+    if (mem.lastPdfPath) {
+      const cleanLast = cleanPdfTitleForSpeech(mem.lastPdfName || mem.lastPdfPath) || 'अघिल्लो दस्तावेज';
+      const pg = mem.lastPage || '1';
+      return {
+        action: 'open_pdf',
+        params: { pdfPath: mem.lastPdfPath, page: pg, language: lang },
+        matchedPdfPath: mem.lastPdfPath,
+        matchedPdfName: mem.lastPdfName,
+        matchedPage: pg,
+        spokenReply:
+          lang === 'en'
+            ? `Reopening your previous document ${cleanLast} on page ${pg}.`
+            : `तपाईंले अघिल्लो पटक हेर्नुभएको ${cleanLast} पृष्ठ ${pg} बाट खोलिएको छ।`,
+        displayText: `**${cleanLast}** (पृष्ठ ${pg}) पुनः खोलियो।`,
+      };
+    }
+  }
+
+  if (
+    /(?:मैले\s*(?:अघिल्लो\s*पटक|पहिले)\s*के\s*सोध|मेरो\s*(?:स्मृति|मेमोरी|इतिहास)\s*(?:के\s*छ|देखाऊ|सुनाऊ|भन)|म\s*को\s*हुँ|मेरो\s*नाम\s*के\s*हो|what\s+did\s+i\s+ask|who\s+am\s+i|show\s+memory)/i.test(
+      transcript
+    )
+  ) {
+    const mem = getStoredVoiceMemory();
+    const partsNe: string[] = [];
+    if (mem.userName) partsNe.push(`तपाईंको नाम ${mem.userName} हो`);
+    if (mem.userRole) partsNe.push(`भूमिका ${mem.userRole} सुरक्षित छ`);
+    if (mem.lastPdfName) {
+      partsNe.push(
+        `पछिल्लो पटक हेर्नुभएको दस्तावेज ${cleanPdfTitleForSpeech(mem.lastPdfName) || mem.lastPdfName} पृष्ठ ${mem.lastPage || '१'} हो`
+      );
+    }
+    if (mem.recentTurns.length > 0) {
+      const lastQs = mem.recentTurns
+        .slice(-3)
+        .map(t => `“${t.transcript}”`)
+        .join(', ');
+      partsNe.push(`पछिल्ला प्रश्नहरू: ${lastQs}`);
+    }
+    if (mem.customNotes.length > 0) {
+      partsNe.push(`तपाईंले टिपाउनुभएका कुरा: ${mem.customNotes.slice(0, 3).join('; ')}`);
+    }
+    const msg =
+      partsNe.length > 0
+        ? partsNe.join('। ') + '।'
+        : 'तपाईंको स्मृतिमा अहिलेसम्म कुनै प्रश्न वा जानकारी सुरक्षित गरिएको छैन।';
+    return {
+      action: 'ask_question',
+      params: { question: transcript, language: lang },
+      spokenReply: cleanSpokenNepali(msg),
+      displayText: msg,
+    };
+  }
+
+  const memCheck = extractMemorySignalsFromTranscript(transcript, getStoredVoiceMemory());
+  if (
+    memCheck.capturedNote &&
+    /^(?:मेरो\s+नाम|म\s+[^\n।]+?(?:हुँ|हूँ|छु)|यो\s*(?:कुरा\s*)?(?:सम्झिराख|याद\s*राख|मेमोरीमा\s*राख)|छोटोमा\s*सुनाऊ|विस्तारमा\s*सुनाऊ|my\s+name\s+is|remember\s+that)/i.test(
+      transcript
+    )
+  ) {
+    saveStoredVoiceMemory(memCheck.updated);
+    return {
+      action: 'ask_question',
+      params: { question: transcript, language: lang },
+      spokenReply: memCheck.capturedNote,
+      displayText: memCheck.capturedNote,
     };
   }
 

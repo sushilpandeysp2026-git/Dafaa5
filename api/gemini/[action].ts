@@ -201,26 +201,6 @@ export default async function handler(req: any, res: any) {
       return res.status(200).json({ success: true, text: result.transcript, language: result.language });
     }
 
-    if (action === 'tts') {
-      const safeVoice = 'Sadaltager' as const;
-      const safeStyle = 'nepali_documentary' as const;
-      const safeTtsModel =
-        body.ttsModel === 'gemini-3.8-flash-tts' || body.ttsModel === 'gemini-3.8-flash-lite-tts'
-          ? body.ttsModel
-          : undefined;
-      const audioBase64 = await generateSpeechTtsWithGemini(String(body.text || '').slice(0, 3200), {
-        language: body.language === 'ne' || body.language === 'en' ? body.language : undefined,
-        voiceName: safeVoice,
-        voiceStyle: safeStyle,
-        style: body.style ? String(body.style) : undefined,
-        ttsModel: safeTtsModel,
-        userApiKey: creds.userApiKey,
-        preferredVertexai: creds.preferredVertexai,
-        allowServerKey: true,
-      });
-      return res.status(200).json({ success: true, audioBase64 });
-    }
-
     if (action === 'voice-command') {
       const result = await parseVoiceCommandWithGemini({
         transcript: String(body.transcript || ''),

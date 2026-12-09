@@ -153,7 +153,7 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({
     >
       <FontSizeScope
         windowId="pdf-viewer-modal"
-        className="relative bg-slate-900 rounded-xl sm:rounded-2xl shadow-2xl border border-slate-700 w-full max-w-5xl h-[96dvh] sm:h-[94vh] flex flex-col overflow-hidden animate-in fade-in zoom-in-95 duration-150"
+        className="relative bg-slate-900 rounded-xl sm:rounded-2xl shadow-2xl border border-slate-700 w-full max-w-[480px] sm:max-w-[95vw] xl:max-w-[1440px] h-[96dvh] sm:h-[94vh] flex flex-col overflow-hidden animate-in fade-in zoom-in-95 duration-150"
         onClick={e => e.stopPropagation()}
       >
         {/* Compact Header */}

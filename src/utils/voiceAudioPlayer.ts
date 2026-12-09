@@ -779,9 +779,10 @@ export function speakWithBrowserFallback(
       const utterance = new SpeechSynthesisUtterance(chunkText);
       utterance.lang = utteranceLang;
 
-      // Keep locked consistent voice & live speed across every chunk
-      utterance.pitch = isActuallyMale ? 0.94 : 0.84;
-      utterance.rate = clampVoiceRate(getStoredVoiceRate());
+      // Keep locked consistent deep male documentary voice & live speed across every chunk
+      utterance.pitch = isActuallyMale ? 0.90 : 0.80;
+      const baseRate = clampVoiceRate(getStoredVoiceRate());
+      utterance.rate = Math.max(0.75, Math.min(1.45, baseRate));
 
       if (matchedVoice) {
         utterance.voice = matchedVoice;

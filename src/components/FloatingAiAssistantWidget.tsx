@@ -54,6 +54,12 @@ import {
   startBrowserSpeechRecognition,
   type BrowserSpeechSession,
 } from '../utils/localVoiceAssistant';
+import {
+  buildVoiceMemoryPromptContext,
+  clearStoredVoiceMemory,
+  getStoredVoiceMemory,
+  recordVoiceInteraction,
+} from '../utils/voiceMemory';
 
 export interface MatchedVoiceDocRef {
   pdfPath: string;
@@ -162,6 +168,9 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
     hasGrantedMicPermission()
   );
   const [hudVisible, setHudVisible] = useState<boolean>(false);
+  const [memoryTurnCount, setMemoryTurnCount] = useState<number>(
+    () => getStoredVoiceMemory().recentTurns.length
+  );
 
   useEffect(() => {
     return subscribeMicPermissionState(granted => {
@@ -592,6 +601,15 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
         setLastAudioBase64('');
         setAutoplayBlocked(false);
 
+        const updatedMem = recordVoiceInteraction({
+          transcript: cleanTranscript,
+          replyText: replyToShow,
+          pdfPath: payload.matchedPdfPath,
+          pdfName: payload.matchedPdfName,
+          page: payload.matchedPage,
+        });
+        setMemoryTurnCount(updatedMem.recentTurns.length);
+
         if (onExecuteVoiceAction) {
           onExecuteVoiceAction(payload);
         }
@@ -700,7 +718,12 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
           // Fast-path: resolve direct portal matches (धारा/दफा/अध्यादेश/फोल्डर/PDF) locally in < 5ms
           // to avoid an extra 3s voice-command server round-trip before starting fast TTS
           const baseCtx = getActiveContext ? getActiveContext(transcript) : {};
-          const ctx = { ...baseCtx, lastMatchedDocs: lastMatchedDocsRef.current };
+          const memCtx = buildVoiceMemoryPromptContext();
+          const ctx = {
+            ...baseCtx,
+            lastMatchedDocs: lastMatchedDocsRef.current,
+            ...(memCtx ? { voiceMemory: memCtx } : {}),
+          };
           const localCandidate = await resolveLocalVoiceCommand({
             transcript,
             preferredLanguage: preferredLang,
@@ -739,6 +762,15 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
             setLastAudioBase64('');
             setAutoplayBlocked(false);
             setVoiceNotice('');
+
+            const updatedMem = recordVoiceInteraction({
+              transcript,
+              replyText: replyToShow,
+              pdfPath: localCandidate.matchedPdfPath,
+              pdfName: localCandidate.matchedPdfName,
+              page: localCandidate.matchedPage,
+            });
+            setMemoryTurnCount(updatedMem.recentTurns.length);
 
             if (onExecuteVoiceAction) {
               onExecuteVoiceAction(localCandidate);
@@ -798,6 +830,15 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
           setLastAudioBase64('');
           setAutoplayBlocked(false);
           setVoiceNotice('');
+
+          const updatedMem = recordVoiceInteraction({
+            transcript,
+            replyText: replyToShow,
+            pdfPath: payload.matchedPdfPath,
+            pdfName: payload.matchedPdfName,
+            page: payload.matchedPage,
+          });
+          setMemoryTurnCount(updatedMem.recentTurns.length);
 
           if (onExecuteVoiceAction) {
             onExecuteVoiceAction(payload);
@@ -1428,11 +1469,28 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
             )}
           </div>
 
-          {/* Voice Lock & Speed Controls Strip (ढिलो / छिटो + 🔒 लक) */}
+          {/* Voice Lock & Speed Controls Strip (ढिलो / छिटो + 🔒 लक) + User Memory Badge */}
           <div className="flex items-center justify-between gap-2 px-1 py-1 rounded-lg bg-slate-800/70 border border-slate-700/80">
-            <span className="text-[10px] text-slate-300 font-semibold truncate">
-              आवाज गति र लक:
-            </span>
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span className="text-[10px] text-slate-300 font-semibold truncate">
+                आवाज गति र लक:
+              </span>
+              {memoryTurnCount > 0 && (
+                <button
+                  type="button"
+                  onClick={e => {
+                    e.stopPropagation();
+                    clearStoredVoiceMemory();
+                    setMemoryTurnCount(0);
+                    setVoiceNotice('सुरक्षित आवाज स्मृति सफा गरियो।');
+                  }}
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-950/80 hover:bg-rose-900/70 text-indigo-200 hover:text-rose-200 border border-indigo-700/60 text-[9.5px] font-semibold cursor-pointer shrink-0 transition-colors"
+                  title="तपाईंको अघिल्लो कुराकानी स्मृति सुरक्षित छ — सफा गर्न क्लिक गर्नुहोस्"
+                >
+                  <span>स्मृति ({memoryTurnCount}) ×</span>
+                </button>
+              )}
+            </div>
             <VoiceSpeedLockControls variant="dark" compact />
           </div>
 

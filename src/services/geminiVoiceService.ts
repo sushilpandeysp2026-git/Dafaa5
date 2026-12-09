@@ -42,6 +42,7 @@ export interface VoiceCommandRequest {
     activeRowSummary?: string;
     matchedRowSnippets?: string[];
     availableDocs?: VoiceDocHint[];
+    voiceMemory?: string;
   };
 }
 
@@ -427,8 +428,8 @@ export async function generateSpeechTtsWithGemini(
 
   const defaultStyle =
     detectedLang === 'ne'
-      ? 'Warm, fluent Nepali narrator (Sadaltager); natural Kathmandu pronunciation, crisp steady pace'
-      : 'Warm, fluent documentary narrator, clear natural pronunciation';
+      ? 'Warm, deep baritone Nepali male documentary narrator; fluent Kathmandu pronunciation with natural Devanagari phrasing, calm authoritative documentary cadence, smooth pauses on commas, crisp clarity without robotic breaks'
+      : 'Warm, deep baritone male documentary narrator; calm authoritative broadcast cadence, crisp natural pronunciation';
 
   const style = options?.style || defaultStyle;
   // Default to low-latency gemini-3.8-flash-lite-tts unless flagship voice design is explicitly requested
@@ -445,21 +446,24 @@ export async function generateSpeechTtsWithGemini(
       apiVersion: 'v1beta',
     },
     async ai => {
-      const ttsAttempts: { model: string; useSpeechMetadata: boolean }[] = options?.ttsModel
+      const ttsAttempts: { model: string; voice: GeminiMaleVoiceName; useSpeechMetadata: boolean }[] = options?.ttsModel
         ? [
-            { model: options.ttsModel, useSpeechMetadata: true },
-            { model: options.ttsModel, useSpeechMetadata: false },
+            { model: options.ttsModel, voice: voiceName, useSpeechMetadata: true },
+            { model: options.ttsModel, voice: 'Charon', useSpeechMetadata: true },
+            { model: options.ttsModel, voice: 'Charon', useSpeechMetadata: false },
           ]
         : preferFlagshipVoiceDesign
         ? [
-            { model: 'gemini-3.8-flash-tts', useSpeechMetadata: true },
-            { model: 'gemini-3.8-flash-lite-tts', useSpeechMetadata: true },
-            { model: 'gemini-3.8-flash-lite-tts', useSpeechMetadata: false },
+            { model: 'gemini-3.8-flash-tts', voice: voiceName, useSpeechMetadata: true },
+            { model: 'gemini-3.8-flash-lite-tts', voice: voiceName, useSpeechMetadata: true },
+            { model: 'gemini-3.8-flash-lite-tts', voice: 'Charon', useSpeechMetadata: true },
+            { model: 'gemini-3.8-flash-lite-tts', voice: 'Charon', useSpeechMetadata: false },
           ]
         : [
-            { model: 'gemini-3.8-flash-lite-tts', useSpeechMetadata: true },
-            { model: 'gemini-3.8-flash-lite-tts', useSpeechMetadata: false },
-            { model: 'gemini-3.8-flash-tts', useSpeechMetadata: true },
+            { model: 'gemini-3.8-flash-lite-tts', voice: voiceName, useSpeechMetadata: true },
+            { model: 'gemini-3.8-flash-lite-tts', voice: 'Charon', useSpeechMetadata: true },
+            { model: 'gemini-3.8-flash-lite-tts', voice: voiceName, useSpeechMetadata: false },
+            { model: 'gemini-3.8-flash-tts', voice: 'Charon', useSpeechMetadata: true },
           ];
 
       let lastErr: any = null;
@@ -477,7 +481,7 @@ export async function generateSpeechTtsWithGemini(
                         speechMetadata: { style },
                       }
                     : {
-                        text: style ? `[Style: ${style}] ${safeText}` : safeText,
+                        text: safeText,
                       },
                 ],
               },
@@ -486,7 +490,7 @@ export async function generateSpeechTtsWithGemini(
               responseModalities: ['AUDIO'],
               speechConfig: {
                 voiceConfig: {
-                  prebuiltVoiceConfig: { voiceName },
+                  prebuiltVoiceConfig: { voiceName: attempt.voice },
                 },
               },
             },
@@ -630,6 +634,7 @@ Active Screen Context:
 - Active Page: ${ctx.page || ctx.mdSyncPage || '1'}
 - Active Section/Row Label: ${ctx.sectionLabel || 'None'}
 ${ctx.activeRowSummary ? `- Active Row/Dafa/Anusuchi Summary: ${ctx.activeRowSummary.slice(0, 1200)}` : ''}
+${ctx.voiceMemory ? `\nPersistent User Voice Memory (previous turns & user preferences):\n${ctx.voiceMemory.slice(0, 1200)}\n` : ''}
 ${Array.isArray(ctx.matchedRowSnippets) && ctx.matchedRowSnippets.length > 0 ? `- Portal Search Snippets Relevant to Query:\n${ctx.matchedRowSnippets.slice(0, 6).join('\n')}` : ''}
 ${activePdfTextSnippet ? `\nExtracted Text of Currently Open PDF Page (${openPageNum}):\n"""\n${activePdfTextSnippet}\n"""\n` : ''}
 

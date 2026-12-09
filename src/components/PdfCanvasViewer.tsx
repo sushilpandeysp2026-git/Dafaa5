@@ -760,20 +760,20 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
         rawContainerHeight > 0
           ? Math.max(120, rawContainerHeight - padY - 8 - extraHeaderReserve)
           : 0;
-      const isWideViewport = availWidth >= 640;
-      const hasVoiceOrSectionHighlight = Boolean((highlightText || '').trim());
+      const isPcScreen =
+        typeof window !== 'undefined' ? window.innerWidth >= 768 : availWidth >= 640;
       const effectiveFitMode: 'page' | 'width' =
         fitMode === 'auto'
-          ? isWideViewport || hasVoiceOrSectionHighlight
-            ? 'page'
-            : 'width'
+          ? isPcScreen && !compact
+            ? 'width'
+            : 'page'
           : fitMode;
       const widthFitScale = availWidth / baseViewport.width;
       const pageFitScale = availHeight > 0 ? Math.min(widthFitScale, availHeight / baseViewport.height) : widthFitScale;
       const fitScale = effectiveFitMode === 'page' ? pageFitScale : widthFitScale;
       const finalScale = Math.max(0.15, Math.min(3.8, fitScale * zoomScale));
 
-      const isMobileViewport = availWidth < 640;
+      const isMobileViewport = !isPcScreen;
       const mobileMaxDpr = zoomScale > 1.25 ? 1.85 : 1.5;
       const rawDpr = Math.min(window.devicePixelRatio || 1, isMobileViewport ? mobileMaxDpr : 2);
       const maxEdgePx = isMobileViewport ? 2600 : 3840;
@@ -1314,10 +1314,12 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                 <ZoomIn className="w-3.5 h-3.5" />
               </button>
               {(() => {
-                const isWide = containerSize.width >= 640;
-                const hasHighlight = Boolean((highlightText || '').trim());
+                const isPcScreen =
+                  typeof window !== 'undefined'
+                    ? window.innerWidth >= 768
+                    : containerSize.width >= 640;
                 const curMode: 'page' | 'width' =
-                  fitMode === 'auto' ? (isWide || hasHighlight ? 'page' : 'width') : fitMode;
+                  fitMode === 'auto' ? (isPcScreen && !compact ? 'width' : 'page') : fitMode;
                 return (
                   <button
                     type="button"
@@ -1327,9 +1329,9 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                       userTouchedScrollRef.current = false;
                     }}
                     className="inline-flex items-center px-1.5 sm:px-2 py-0.5 rounded bg-indigo-800/80 hover:bg-indigo-700 text-indigo-100 border border-indigo-600/60 font-semibold cursor-pointer shrink-0 text-[10px] sm:text-[11px]"
-                    title="पूर्ण पोर्ट्रेट पृष्ठ वा चौडाइ फिट छान्नुहोस्"
+                    title="PC मा ल्यान्डस्केप (चौडाइ फिट) र मोबाइलमा पोर्ट्रेट (पूर्ण पृष्ठ) दृश्य बदल्नुहोस्"
                   >
-                    {curMode === 'page' ? 'पूर्ण पृष्ठ' : 'चौडाइ फिट'}
+                    {curMode === 'page' ? 'पोर्ट्रेट पृष्ठ' : 'ल्यान्डस्केप फिट'}
                   </button>
                 );
               })()}

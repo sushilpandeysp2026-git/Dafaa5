@@ -157,7 +157,7 @@ function deduplicateSpokenSentences(text: string): string {
   }
 
   if (kept.length === 0) return text;
-  return `${kept.join(' । ')} ।`.replace(/\s+।/g, ' ।').replace(/\s+/g, ' ').trim();
+  return `${kept.join('। ')}।`.replace(/\s+।/g, '।').replace(/\s+/g, ' ').trim();
 }
 
 export function isConstitutionDocument(info: {
@@ -504,14 +504,15 @@ export function cleanSpokenNepali(
     '$1 $2'
   );
 
-  // 19. Normalize punctuation and whitespace
+  // 19. Normalize punctuation and whitespace for smooth documentary speech flow
   text = text.replace(/[,،]\s*[,،]+/g, ', ');
-  text = text.replace(/।\s*।+/g, ' । ');
-  text = text.replace(/,\s*।/g, ' । ');
-  text = text.replace(/।\s*,/g, ' । ');
+  text = text.replace(/।\s*।+/g, '। ');
+  text = text.replace(/\s+([।,])/g, '$1');
+  text = text.replace(/,\s*।/g, '। ');
+  text = text.replace(/।\s*,/g, '। ');
   text = text.replace(/^\s*[।,]+\s*/gm, '');
   text = text.replace(/[ \t]+/g, ' ');
-  text = text.replace(/\n\s*\n+/g, ' ।\n');
+  text = text.replace(/\n\s*\n+/g, '।\n');
 
   // 20. Sentence-level deduplication so धारा/उपधारा/दफा/उपदफा are NEVER repeated twice
   text = deduplicateSpokenSentences(text);
