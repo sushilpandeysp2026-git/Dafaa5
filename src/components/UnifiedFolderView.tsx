@@ -3,7 +3,7 @@ import {
   FileText, Search, Download, FileSpreadsheet, Eye,
   Sparkles, Columns, ArrowRight, FolderTree, RefreshCw, CheckCircle2, X
 } from 'lucide-react';
-import { LegalRow, DocumentSummary, StoredDafaSummaryRecord, StoredPdfSummaryRecord, ExternalAiModalTarget } from '../types';
+import { LegalRow, DocumentSummary, StoredDafaSummaryRecord, StoredPdfSummaryRecord, ExternalAiModalTarget, SabdakoshEntry } from '../types';
 import type { DocSummaryCoverage, FolderSummaryCoverage } from '../utils/summaryCoverage';
 import { FolderQuickSearch } from './FolderQuickSearch';
 import { DocumentCardQuickSearch } from './DocumentCardQuickSearch';
@@ -180,6 +180,7 @@ export interface UnifiedFolderViewProps {
   documents: DocumentSummary[];
   cachedDafaMap?: Map<string, StoredDafaSummaryRecord>;
   cachedPdfSummaries?: StoredPdfSummaryRecord[];
+  sabdakoshEntries?: SabdakoshEntry[];
   docStatusByPath?: Map<string, DocSummaryCoverage>;
   folderStatus?: FolderSummaryCoverage;
   onOpenPdf: (path: string, page: string, highlightText?: string) => void;
@@ -201,6 +202,7 @@ export const UnifiedFolderView: React.FC<UnifiedFolderViewProps> = ({
   documents,
   cachedDafaMap,
   cachedPdfSummaries,
+  sabdakoshEntries = [],
   docStatusByPath,
   folderStatus,
   onOpenPdf,
@@ -736,6 +738,7 @@ export const UnifiedFolderView: React.FC<UnifiedFolderViewProps> = ({
                   documents={folderDocs}
                   cachedDafaMap={cachedDafaMap}
                   cachedPdfSummaries={cachedPdfSummaries}
+                  sabdakoshEntries={sabdakoshEntries}
                   onOpenModal={onOpenModal}
                   onOpenPdf={onOpenPdf}
                   onOpenMdSync={onOpenMdSync}

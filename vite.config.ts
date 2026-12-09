@@ -8,11 +8,30 @@ import { defineConfig, type Plugin } from 'vite';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+function copyDirRecursiveSync(srcDir: string, destDir: string) {
+  if (!fs.existsSync(srcDir)) return;
+  fs.mkdirSync(destDir, { recursive: true });
+  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    const srcPath = path.join(srcDir, entry.name);
+    const destPath = path.join(destDir, entry.name);
+    if (entry.isDirectory()) {
+      copyDirRecursiveSync(srcPath, destPath);
+    } else if (entry.isFile()) {
+      if (fs.existsSync(destPath)) {
+        const sStat = fs.statSync(srcPath);
+        const dStat = fs.statSync(destPath);
+        if (sStat.size === dStat.size && sStat.mtimeMs <= dStat.mtimeMs) continue;
+      }
+      fs.copyFileSync(srcPath, destPath);
+    }
+  }
+}
+
 function copyRepoDataToPublicPlugin(): Plugin {
   const syncFiles = () => {
     const dataDir = path.resolve(__dirname, 'data');
     const publicDataDir = path.resolve(__dirname, 'public', 'data');
-    for (const fileName of ['summaries.json', 'pdfs.json', 'updafa_inventory.json']) {
+    for (const fileName of ['summaries.json', 'pdfs.json', 'updafa_inventory.json', 'sabdakosh.json']) {
       const src = path.join(dataDir, fileName);
       const dest = path.join(publicDataDir, fileName);
       try {
@@ -24,6 +43,16 @@ function copyRepoDataToPublicPlugin(): Plugin {
           if (sStat.size === dStat.size && sStat.mtimeMs <= dStat.mtimeMs) continue;
         }
         fs.copyFileSync(src, dest);
+      } catch {
+        // non-fatal
+      }
+    }
+
+    const pdfjsBase = path.resolve(__dirname, 'node_modules', 'pdfjs-dist');
+    const publicPdfjsBase = path.resolve(__dirname, 'public', 'pdfjs');
+    for (const subDir of ['cmaps', 'standard_fonts', 'wasm']) {
+      try {
+        copyDirRecursiveSync(path.join(pdfjsBase, subDir), path.join(publicPdfjsBase, subDir));
       } catch {
         // non-fatal
       }
@@ -79,6 +108,7 @@ export default defineConfig(() => {
           : {
               ignored: [
                 '**/public/pdfs/**',
+                '**/public/pdfjs/**',
                 '**/public/data/**',
                 '**/data/**',
                 '**/backups/**',

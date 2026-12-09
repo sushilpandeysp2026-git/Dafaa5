@@ -24,6 +24,9 @@ import {
   Copy,
   Check,
   Download,
+  Book,
+  Volume2,
+  Square,
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import type {
@@ -34,6 +37,7 @@ import type {
   OfficialSourcesMonitorResponse,
   PdfSubmissionRecord,
   PdfSubmissionType,
+  SabdakoshEntry,
 } from '../types';
 import { FontSizeScope } from '../context/FontSizeContext';
 import { FontSizeControls } from './FontSizeControls';
@@ -48,9 +52,22 @@ import {
   migrateAdminsViaServer,
   migrateSummariesAndMetadataToTurso,
   triggerDailyBackupViaServer,
+  saveSabdakoshEntriesViaServer,
+  deleteSabdakoshEntryViaServer,
+  syncSabdakoshGitHubViaServer,
+  extractSabdakoshPdfPagesViaServer,
   type AdminDirectoryEntry,
   type TursoPdfMetadataRecord,
 } from '../services/tursoSummaryStore';
+import {
+  searchSabdakosh,
+  speakSabdakoshEntry,
+  stopSabdakoshSpeech,
+} from '../utils/sabdakoshSearch';
+import {
+  parseSabdakoshInput,
+  formatSabdakoshEntriesAsText,
+} from '../utils/sabdakoshTextParser';
 import {
   fetchLegacyFirestoreDataForMigration,
   type LegacyFirestoreMigrationBundle,
@@ -130,6 +147,8 @@ interface AdminFolderViewProps {
   onRefreshSummaryStore?: (force?: boolean) => Promise<void>;
   onScanUpdafaInventory?: (opts?: { includeOcrWithAi?: boolean; targetPdfPath?: string }) => Promise<any>;
   scanningUpdafaInventory?: boolean;
+  sabdakoshEntries?: SabdakoshEntry[];
+  onRefreshSabdakosh?: (force?: boolean) => Promise<any>;
 }
 
 export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
@@ -187,6 +206,8 @@ export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
   onRefreshSummaryStore,
   onScanUpdafaInventory,
   scanningUpdafaInventory = false,
+  sabdakoshEntries = [],
+  onRefreshSabdakosh,
 }) => {
   const [internalSubWindow, setInternalSubWindow] = useState<AdminSubWindow>('new-version');
   const subWindow = activeSubWindow || internalSubWindow;
@@ -226,6 +247,150 @@ export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
   const [legacyStatus, setLegacyStatus] = useState<{ type: 'ok' | 'err'; text: string } | null>(
     null
   );
+
+  // Sabdakosh External AI & Turso Management States
+  const [sabdakoshPdfPath, setSabdakoshPdfPath] = useState<string>(
+    '१०. कानुनी संगालो/१०.२. भूमि शब्दकोश २०७७/भूमि शब्दकोश(तेस्रो संसोधन २०७७), २०७०-१०-०१.pdf'
+  );
+  const [sabdakoshStartPage, setSabdakoshStartPage] = useState<number>(14);
+  const [sabdakoshEndPage, setSabdakoshEndPage] = useState<number>(25);
+  const [sabdakoshPromptFormat, setSabdakoshPromptFormat] = useState<'text' | 'json'>('text');
+  const [sabdakoshExtracting, setSabdakoshExtracting] = useState<boolean>(false);
+  const [sabdakoshExtractedPrompt, setSabdakoshExtractedPrompt] = useState<string>('');
+  const [sabdakoshCopiedPrompt, setSabdakoshCopiedPrompt] = useState<boolean>(false);
+  const [sabdakoshJsonInput, setSabdakoshJsonInput] = useState<string>('');
+  const [sabdakoshSaving, setSabdakoshSaving] = useState<boolean>(false);
+  const [sabdakoshSyncingGithub, setSabdakoshSyncingGithub] = useState<boolean>(false);
+  const [sabdakoshFeedback, setSabdakoshFeedback] = useState<string>('');
+  const [sabdakoshSearchFilter, setSabdakoshSearchFilter] = useState<string>('');
+  const [sabdakoshDisplayLimit, setSabdakoshDisplayLimit] = useState<number>(60);
+  const [speakingSabdakoshId, setSpeakingSabdakoshId] = useState<string | null>(null);
+  const [deletingSabdakoshId, setDeletingSabdakoshId] = useState<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      stopSabdakoshSpeech();
+    };
+  }, []);
+
+  const parsedSabdakoshPreview = useMemo(
+    () => parseSabdakoshInput(sabdakoshJsonInput),
+    [sabdakoshJsonInput]
+  );
+
+  const handleExtractSabdakoshPrompt = async () => {
+    if (sabdakoshExtracting) return;
+    setSabdakoshExtracting(true);
+    setSabdakoshFeedback('PDF पृष्ठहरूबाट पाठ संकलन गरी बाह्य AI प्रम्प्ट तयार गरिँदैछ...');
+    try {
+      const res = await extractSabdakoshPdfPagesViaServer({
+        pdfPath: sabdakoshPdfPath,
+        startPage: Number(sabdakoshStartPage) || 14,
+        endPage: Number(sabdakoshEndPage) || 25,
+        outputFormat: sabdakoshPromptFormat,
+      });
+      setSabdakoshExtractedPrompt(res.promptTemplate);
+      await navigator.clipboard?.writeText(res.promptTemplate);
+      setSabdakoshCopiedPrompt(true);
+      setTimeout(() => setSabdakoshCopiedPrompt(false), 4000);
+      setSabdakoshFeedback(
+        sabdakoshPromptFormat === 'text'
+          ? `पृष्ठ ${toDevaDigits(sabdakoshStartPage)} देखि ${toDevaDigits(sabdakoshEndPage)} सम्मको Text-to-Text प्रम्प्ट क्लिपबोर्डमा कपी भयो ✅ बाह्य AI मा टाँसेर आएको सादा Text उत्तर सिधै तल पेस्ट गर्नुहोस्।`
+          : `पृष्ठ ${toDevaDigits(sabdakoshStartPage)} देखि ${toDevaDigits(sabdakoshEndPage)} सम्मको JSON प्रम्प्ट क्लिपबोर्डमा कपी भयो ✅ बाह्य AI मा टाँसेर आएको JSON तल पेस्ट गर्नुहोस्।`
+      );
+    } catch (err: any) {
+      setSabdakoshFeedback(`प्रम्प्ट निकाल्न असफल: ${err?.message || 'अज्ञात त्रुटि'}`);
+    } finally {
+      setSabdakoshExtracting(false);
+    }
+  };
+
+  const handleConvertSabdakoshPreview = (target: 'json' | 'text') => {
+    if (parsedSabdakoshPreview.entries.length === 0) {
+      setSabdakoshFeedback('रूपान्तरण गर्न पहिले मान्य Text वा JSON पेस्ट गर्नुहोस्।');
+      return;
+    }
+    if (target === 'json') {
+      setSabdakoshJsonInput(JSON.stringify(parsedSabdakoshPreview.entries, null, 2));
+      setSabdakoshFeedback(
+        `${toDevaDigits(parsedSabdakoshPreview.entries.length)} प्रविष्टि Text बाट JSON मा रूपान्तरण गरियो।`
+      );
+    } else {
+      setSabdakoshJsonInput(formatSabdakoshEntriesAsText(parsedSabdakoshPreview.entries));
+      setSabdakoshFeedback(
+        `${toDevaDigits(parsedSabdakoshPreview.entries.length)} प्रविष्टि सादा Text ढाँचामा रूपान्तरण गरियो।`
+      );
+    }
+  };
+
+  const handleSaveSabdakoshJson = async () => {
+    if (sabdakoshSaving) return;
+    const raw = sabdakoshJsonInput.trim();
+    if (!raw) {
+      setSabdakoshFeedback('कृपया बाह्य AI बाट आएको सादा Text वा JSON पेस्ट गर्नुहोस्।');
+      return;
+    }
+    setSabdakoshSaving(true);
+    setSabdakoshFeedback('Turso मा शब्दहरू सेभ हुँदैछ र GitHub सिंक गरिँदैछ...');
+    try {
+      const parsed = parseSabdakoshInput(raw);
+      const list = parsed.entries;
+      if (list.length === 0) {
+        throw new Error(
+          'मान्य शब्दकोश ढाँचा फेला परेन। कृपया "शब्द: ... / अर्थ: ..." Text ढाँचा वा JSON पेस्ट गर्नुहोस्।'
+        );
+      }
+      const res = await saveSabdakoshEntriesViaServer({
+        entries: list,
+      });
+      setSabdakoshFeedback(
+        `सफलतापूर्वक Turso मा ${toDevaDigits(res.savedCount)} शब्दहरू (${parsed.format === 'text' ? 'Text-to-Text' : 'JSON'}) सेभ गरियो र GitHub सिंक भयो! कुल शब्द: ${toDevaDigits(res.totalEntries)}`
+      );
+      setSabdakoshJsonInput('');
+      await onRefreshSabdakosh?.(true);
+    } catch (err: any) {
+      setSabdakoshFeedback(`सेभ गर्न असफल: ${err?.message || 'अवैध ढाँचा'}`);
+    } finally {
+      setSabdakoshSaving(false);
+    }
+  };
+
+  const handleSyncSabdakoshGitHub = async () => {
+    if (sabdakoshSyncingGithub) return;
+    setSabdakoshSyncingGithub(true);
+    setSabdakoshFeedback('GitHub सँग शब्दकोश सिंक गरिँदैछ...');
+    try {
+      const res = await syncSabdakoshGitHubViaServer();
+      setSabdakoshFeedback(
+        `GitHub सिंक सफल ✅ ${toDevaDigits(res.totalEntries)} शब्दहरू data/sabdakosh.json मा commit भयो।`
+      );
+    } catch (err: any) {
+      setSabdakoshFeedback(`GitHub सिंक त्रुटि: ${err?.message || 'असफल भयो'}`);
+    } finally {
+      setSabdakoshSyncingGithub(false);
+    }
+  };
+
+  const handleDeleteSabdakoshWord = async (id: string, word: string) => {
+    if (deletingSabdakoshId) return;
+    if (!window.confirm(`के तपाईं “${word}” शब्द शब्दकोशबाट हटाउन निश्चित हुनुहुन्छ?`)) return;
+    setDeletingSabdakoshId(id);
+    try {
+      await deleteSabdakoshEntryViaServer(id);
+      setSabdakoshFeedback(`“${word}” शब्द Turso र GitHub बाट हटाइयो।`);
+      await onRefreshSabdakosh?.(true);
+    } catch (err: any) {
+      setSabdakoshFeedback(`हटाउन असफल: ${err?.message || 'त्रुटि'}`);
+    } finally {
+      setDeletingSabdakoshId(null);
+    }
+  };
+
+  const filteredSabdakoshEntries = useMemo(() => {
+    const q = sabdakoshSearchFilter.trim();
+    if (!q) return sabdakoshEntries;
+    return searchSabdakosh(sabdakoshEntries, q).map(r => r.entry);
+  }, [sabdakoshEntries, sabdakoshSearchFilter]);
 
   const loadAdmins = async () => {
     if (!isOwner) return;
@@ -1327,6 +1492,363 @@ export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
                 {firestoreSyncStatus}
               </div>
             )}
+          </div>
+
+          {/* Turso & External AI Sabdakosh Dictionary Management */}
+          <div className="rounded-xl border border-amber-300/80 bg-white p-4 space-y-4 shadow-2xs">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2 border-b border-amber-100">
+              <div className="space-y-0.5">
+                <h4 className="font-bold text-slate-900 text-sm flex items-center gap-2">
+                  <Book className="w-4 h-4 text-amber-600 shrink-0" />
+                  <span>शब्दकोश व्यवस्थापन (Turso LibSQL & बाह्य AI प्रम्प्ट)</span>
+                </h4>
+                <p className="text-[11px] text-slate-600">
+                  भूमि शब्दकोश PDF बाट पृष्ठहरू छानी बाह्य AI (Gemini / ChatGPT) का लागि प्रम्प्ट निकाल्नुहोस् र बाह्य AI ले दिएको JSON लाई Turso तथा GitHub (<span className="font-mono text-slate-800">data/sabdakosh.json</span>) मा एक क्लिकमा सुरक्षित गर्नुहोस्।
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <span className="text-xs px-2.5 py-1 rounded-full bg-amber-100 border border-amber-300 text-amber-900 font-bold">
+                  {toDevaDigits(sabdakoshEntries.length)} शब्दहरू सुरक्षित
+                </span>
+                <button
+                  type="button"
+                  disabled={sabdakoshSyncingGithub}
+                  onClick={() => void handleSyncSabdakoshGitHub()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white font-bold text-xs cursor-pointer"
+                  title="सबै शब्दहरू GitHub data/sabdakosh.json मा commit गर्नुहोस्"
+                >
+                  <GitBranch className={`w-3.5 h-3.5 ${sabdakoshSyncingGithub ? 'animate-spin' : ''}`} />
+                  <span>{sabdakoshSyncingGithub ? 'सिंक हुँदैछ...' : 'GitHub सिंक'}</span>
+                </button>
+              </div>
+            </div>
+
+            {sabdakoshFeedback && (
+              <div className="text-xs px-3 py-2 rounded-lg bg-amber-50 border border-amber-300 text-amber-950 font-medium flex items-center justify-between gap-2">
+                <span>{sabdakoshFeedback}</span>
+                <button
+                  type="button"
+                  onClick={() => setSabdakoshFeedback('')}
+                  className="text-amber-800 hover:text-amber-950 cursor-pointer font-bold text-xs"
+                >
+                  ✕
+                </button>
+              </div>
+            )}
+
+            {/* Step 1: Select PDF & Extract External AI Prompt */}
+            <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                  <span className="w-5 h-5 rounded-full bg-amber-600 text-white text-[11px] inline-flex items-center justify-center font-bold">
+                    १
+                  </span>
+                  <span>PDF बाट पृष्ठ छान्ने र बाह्य AI प्रम्प्ट (Text → Text वा JSON) कपी गर्ने:</span>
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <div className="inline-flex rounded-md border border-slate-300 bg-white p-0.5 text-[11px] font-bold">
+                    <button
+                      type="button"
+                      onClick={() => setSabdakoshPromptFormat('text')}
+                      className={`px-2 py-0.5 rounded cursor-pointer transition-colors ${
+                        sabdakoshPromptFormat === 'text'
+                          ? 'bg-amber-600 text-white'
+                          : 'text-slate-600 hover:bg-slate-100'
+                      }`}
+                    >
+                      सादा Text (Text→Text)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSabdakoshPromptFormat('json')}
+                      className={`px-2 py-0.5 rounded cursor-pointer transition-colors ${
+                        sabdakoshPromptFormat === 'json'
+                          ? 'bg-amber-600 text-white'
+                          : 'text-slate-600 hover:bg-slate-100'
+                      }`}
+                    >
+                      JSON ढाँचा
+                    </button>
+                  </div>
+                  {sabdakoshCopiedPrompt && (
+                    <span className="text-[11px] font-bold text-emerald-700 bg-emerald-100 px-2 py-0.5 rounded">
+                      क्लिपबोर्डमा कपी भयो ✅
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+                <div className="sm:col-span-6 space-y-1">
+                  <label className="text-[11px] font-semibold text-slate-700">स्रोत PDF:</label>
+                  <select
+                    value={sabdakoshPdfPath}
+                    onChange={e => setSabdakoshPdfPath(e.target.value)}
+                    className="w-full text-xs px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white focus:outline-none focus:ring-1 focus:ring-amber-500 font-medium"
+                  >
+                    <option value="१०. कानुनी संगालो/१०.२. भूमि शब्दकोश २०७७/भूमि शब्दकोश(तेस्रो संसोधन २०७७), २०७०-१०-०१.pdf">
+                      १०.२. भूमि शब्दकोश (तेस्रो संसोधन २०७७), २०७०-१०-०१.pdf (३०२ पृष्ठ)
+                    </option>
+                    <option value="१०. कानुनी संगालो/१०.३. नेपाली बृहत् शब्दकोश नेपाल प्रज्ञा प्रिष्ठानद्वारा/नेपाली बृहत् शब्दकोश(दसौँ संस्करण २०७५),२०४०.pdf">
+                      १०.३. नेपाली बृहत् शब्दकोश (दसौँ संस्करण २०७५),२०४०.pdf (१,३८० पृष्ठ)
+                    </option>
+                    {documents
+                      .filter(
+                        d =>
+                          d.path !==
+                            '१०. कानुनी संगालो/१०.२. भूमि शब्दकोश २०७७/भूमि शब्दकोश(तेस्रो संसोधन २०७७), २०७०-१०-०१.pdf' &&
+                          d.path !==
+                            '१०. कानुनी संगालो/१०.३. नेपाली बृहत् शब्दकोश नेपाल प्रज्ञा प्रिष्ठानद्वारा/नेपाली बृहत् शब्दकोश(दसौँ संस्करण २०७५),२०४०.pdf'
+                      )
+                      .slice(0, 30)
+                      .map(d => (
+                        <option key={d.path} value={d.path}>
+                          {d.folderId} {d.filename}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+
+                <div className="sm:col-span-2 space-y-1">
+                  <label className="text-[11px] font-semibold text-slate-700">सुरु पृष्ठ:</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={1500}
+                    value={sabdakoshStartPage}
+                    onChange={e => setSabdakoshStartPage(Number(e.target.value))}
+                    className="w-full text-xs px-2 py-1.5 rounded-lg border border-slate-300 bg-white focus:outline-none focus:ring-1 focus:ring-amber-500 font-medium text-center"
+                  />
+                </div>
+
+                <div className="sm:col-span-2 space-y-1">
+                  <label className="text-[11px] font-semibold text-slate-700">अन्तिम पृष्ठ:</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={1500}
+                    value={sabdakoshEndPage}
+                    onChange={e => setSabdakoshEndPage(Number(e.target.value))}
+                    className="w-full text-xs px-2 py-1.5 rounded-lg border border-slate-300 bg-white focus:outline-none focus:ring-1 focus:ring-amber-500 font-medium text-center"
+                  />
+                </div>
+
+                <div className="sm:col-span-2">
+                  <button
+                    type="button"
+                    disabled={sabdakoshExtracting}
+                    onClick={() => void handleExtractSabdakoshPrompt()}
+                    className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white font-bold text-xs cursor-pointer transition-colors shadow-2xs"
+                  >
+                    <Copy className={`w-3.5 h-3.5 ${sabdakoshExtracting ? 'animate-spin' : ''}`} />
+                    <span>{sabdakoshExtracting ? 'बन्दैछ...' : 'प्रम्प्ट कपी'}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Step 2: Paste External AI Text-to-Text or JSON & Save to Turso & GitHub */}
+            <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                  <span className="w-5 h-5 rounded-full bg-emerald-600 text-white text-[11px] inline-flex items-center justify-center font-bold">
+                    २
+                  </span>
+                  <span>बाह्य AI बाट आएको सादा Text वा JSON यहाँ पेस्ट गरी सेभ गर्नुहोस्:</span>
+                </span>
+                <div className="flex items-center gap-1.5">
+                  {parsedSabdakoshPreview.entries.length > 0 && (
+                    <span className="text-[11px] font-bold text-emerald-700 bg-emerald-100 px-2 py-0.5 rounded">
+                      {toDevaDigits(parsedSabdakoshPreview.entries.length)} शब्द पहिचान ({parsedSabdakoshPreview.format.toUpperCase()})
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    disabled={parsedSabdakoshPreview.entries.length === 0}
+                    onClick={() =>
+                      handleConvertSabdakoshPreview(
+                        parsedSabdakoshPreview.format === 'text' ? 'json' : 'text'
+                      )
+                    }
+                    className="text-[11px] font-semibold px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-40 text-slate-700 cursor-pointer"
+                    title="Text र JSON ढाँचाबीच रूपान्तरण गर्नुहोस्"
+                  >
+                    {parsedSabdakoshPreview.format === 'text' ? 'Text → JSON रूपान्तरण' : 'JSON → Text रूपान्तरण'}
+                  </button>
+                </div>
+              </div>
+
+              <textarea
+                rows={5}
+                value={sabdakoshJsonInput}
+                onChange={e => setSabdakoshJsonInput(e.target.value)}
+                placeholder='बाह्य AI बाट आएको सादा Text वा JSON दुवै यहाँ पेस्ट गर्न सक्नुहुन्छ, जस्तै (Text-to-Text):
+शब्द: अकर
+रोमन: akar
+अंग्रेजी: tax free, without tax
+पृष्ठ: 14
+सन्दर्भ: भूमि शब्दकोश २०७७
+अर्थ: सरकारी वा गैरसरकारी कर, पोत, शुल्क आदि नलाग्ने।
+---
+शब्द: कित्ता
+अर्थ: नापी नक्सामा सिमाना छुट्ट्याइएको जग्गाको एक खण्ड वा टुक्रा।'
+                className="w-full text-xs font-mono p-2.5 rounded-lg border border-slate-300 bg-white focus:outline-none focus:ring-1 focus:ring-emerald-500 text-slate-800"
+              />
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] text-slate-500">
+                  (सेभ गर्दा Turso Database, Local Cache र GitHub <span className="font-mono">data/sabdakosh.json</span> ३ वटैमा स्वतः सिंक हुनेछ)
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={!sabdakoshJsonInput.trim() || sabdakoshSaving}
+                    onClick={() => void handleSaveSabdakoshJson()}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 text-white font-bold text-xs cursor-pointer shadow-2xs transition-colors"
+                  >
+                    <Database className={`w-3.5 h-3.5 ${sabdakoshSaving ? 'animate-spin' : ''}`} />
+                    <span>{sabdakoshSaving ? 'Turso मा सेभ हुँदैछ...' : 'Turso मा सेभ & GitHub सिंक गर्नुहोस्'}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Step 3: Browse Existing Dictionary Words, Test Audio & Remove */}
+            <div className="space-y-2 pt-2 border-t border-slate-200">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-bold text-slate-800">
+                    मौजुदा शब्दहरू ({toDevaDigits(sabdakoshEntries.length)} कुल):
+                  </span>
+                  {sabdakoshSearchFilter && (
+                    <span className="text-[11px] text-slate-500">
+                      ({toDevaDigits(filteredSabdakoshEntries.length)} भेटिए)
+                    </span>
+                  )}
+                </div>
+                <input
+                  type="text"
+                  value={sabdakoshSearchFilter}
+                  onChange={e => {
+                    setSabdakoshSearchFilter(e.target.value);
+                    setSabdakoshDisplayLimit(60);
+                  }}
+                  placeholder="शब्द खोज्नुहोस्..."
+                  className="text-xs px-2.5 py-1 rounded-md border border-slate-300 bg-white focus:outline-none focus:ring-1 focus:ring-amber-500 w-full sm:w-60"
+                />
+              </div>
+
+              <div className="max-h-80 overflow-y-auto space-y-2 pr-1">
+                {filteredSabdakoshEntries.length === 0 ? (
+                  <div className="text-center py-6 text-xs text-slate-500 bg-slate-50 rounded-lg border border-slate-200">
+                    कुनै शब्द फेला परेन। माथिबाट नयाँ शब्दहरू थप्न सक्नुहुन्छ।
+                  </div>
+                ) : (
+                  filteredSabdakoshEntries.slice(0, sabdakoshDisplayLimit).map(e => {
+                    const isSpeaking = speakingSabdakoshId === e.id;
+                    const isDeleting = deletingSabdakoshId === e.id;
+                    return (
+                      <div
+                        key={e.id}
+                        className="rounded-lg border border-amber-200 bg-amber-50/30 p-2.5 text-xs space-y-1.5 transition-colors hover:bg-amber-50/60"
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <strong className="text-amber-950 font-bold text-sm">
+                              {e.word}
+                            </strong>
+                            {e.romanized && (
+                              <span className="text-[11px] text-slate-500 italic">
+                                ({e.romanized})
+                              </span>
+                            )}
+                            {e.englishTerm && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 font-medium">
+                                {e.englishTerm}
+                              </span>
+                            )}
+                            {e.category && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-700">
+                                {e.category}
+                              </span>
+                            )}
+                            {e.page && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-white border border-amber-300 text-amber-800">
+                                पृ. {toDevaDigits(e.page)}
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (isSpeaking) {
+                                  stopSabdakoshSpeech();
+                                  setSpeakingSabdakoshId(null);
+                                } else {
+                                  setSpeakingSabdakoshId(e.id);
+                                  speakSabdakoshEntry(e, () => setSpeakingSabdakoshId(null));
+                                }
+                              }}
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold cursor-pointer ${
+                                isSpeaking
+                                  ? 'bg-rose-600 text-white animate-pulse'
+                                  : 'bg-amber-600 hover:bg-amber-700 text-white'
+                              }`}
+                              title="TTS आवाज परीक्षण गर्नुहोस्"
+                            >
+                              {isSpeaking ? (
+                                <>
+                                  <Square className="w-2.5 h-2.5" />
+                                  <span>रोक्नुहोस्</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Volume2 className="w-2.5 h-2.5" />
+                                  <span>आवाज</span>
+                                </>
+                              )}
+                            </button>
+
+                            <button
+                              type="button"
+                              disabled={isDeleting}
+                              onClick={() => void handleDeleteSabdakoshWord(e.id, e.word)}
+                              className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer transition-colors"
+                              title="यो शब्द Turso र GitHub बाट हटाउनुहोस्"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="text-slate-700 leading-relaxed text-[11px] bg-white p-2 rounded border border-amber-200/50">
+                          {e.meaningNepali}
+                        </div>
+
+                        {e.referenceLaw && (
+                          <div className="text-[10px] text-slate-500">
+                            स्रोत: <span className="text-slate-700 font-medium">{e.referenceLaw}</span>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+                {filteredSabdakoshEntries.length > sabdakoshDisplayLimit && (
+                  <div className="pt-1 text-center">
+                    <button
+                      type="button"
+                      onClick={() => setSabdakoshDisplayLimit(lim => lim + 60)}
+                      className="px-3 py-1.5 rounded-md bg-amber-100 hover:bg-amber-200 text-amber-950 font-semibold text-xs cursor-pointer"
+                    >
+                      थप ६० वटा देखाउनुहोस् ({toDevaDigits(filteredSabdakoshEntries.length - sabdakoshDisplayLimit)} बाँकी)
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
           </div>
 
           {/* Owner-Only: Single Owner + Admin Accounts Management (Turso + GitHub data/admins.json) */}

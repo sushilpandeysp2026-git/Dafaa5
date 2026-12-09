@@ -154,6 +154,14 @@ function buildPathVariants(pdfPath: string): string[] {
     );
     variants.add('pdfs/४. नियमावली/वन नियमावली (तेस्रो संसोधन २०८२) २०७९, २०८२-१०-०८.pdf');
   }
+  if (clean.includes('भूमि सम्बन्धी (एक्काइसौ संसोधन) नियमहरु २०२१')) {
+    variants.add(
+      'pdfs/४. नियमावली/भूमि सम्बन्धी (एक्काइसौ संसोधन) नियमहरु २०२१, २०८३-०२-११.pdf.pdf'
+    );
+    variants.add(
+      'pdfs/११. जोड्नु पर्ने कानुन/११.१. भुमि आयोग हाल/भूमि सम्बन्धी (एक्काइसौ संसोधन) नियमहरु २०२१, २०८३-०२-११.pdf.pdf'
+    );
+  }
 
   return Array.from(variants);
 }

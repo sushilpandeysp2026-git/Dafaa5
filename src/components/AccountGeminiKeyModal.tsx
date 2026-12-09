@@ -51,7 +51,7 @@ export const AccountGeminiKeyModal: React.FC = () => {
     setIsSigningIn(true);
     setStatusError('');
     try {
-      await signInWithGoogle();
+      await signInWithGoogle({ onError: setStatusError });
     } catch (err: any) {
       setStatusError(err?.message || 'Google Sign-In सफल हुन सकेन।');
     } finally {

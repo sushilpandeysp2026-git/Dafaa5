@@ -80,6 +80,7 @@ import {
   GitHubRepoPdfDiffItem,
   ApprovedRepoDocumentEntry,
   ExternalAiModalTarget,
+  SabdakoshEntry,
 } from './types';
 import {
   canonicalDedupDocKey,
@@ -102,6 +103,7 @@ import {
   listCachedUpdafaInventory,
   migrateSummariesAndMetadataToTurso,
   triggerUpdafaInventoryScan,
+  fetchSabdakoshFromTursoOrStatic,
 } from './services/tursoSummaryStore';
 import {
   buildRowSummarySearchText,
@@ -119,7 +121,7 @@ import {
 import { computeSummaryCoverage, toDevaDigits } from './utils/summaryCoverage';
 import { useAppBackNavigation } from './utils/useAppBackNavigation';
 import { safeFetchJson } from './utils/safeFetchJson';
-import { signInWithGoogleUnified } from './utils/userGeminiKeySession';
+import { AUTH_ERROR_EVENT, signInWithGoogleUnified } from './utils/userGeminiKeySession';
 import {
   filterUnsyncedGithubDiffs,
   markGithubPdfSyncedInStorage,
@@ -219,7 +221,7 @@ const FOLDERS_CONFIG: FolderConfig[] = [
     folderName: '१०. कानुनी संगालो',
     shortLabel: '१०. कानुनी संगालो',
     themeColor: 'amber',
-    description: '१०.१. सुकुम्बासी समस्या समाधान आयोगका कार्यादेशहरू तथा १०.२.१., १०.२.३.–१०.२.७. (संगालो–५ तथा ७ देखि ११ सम्मका ६ स्वतन्त्र नापी निर्देशिका, डिजिटल SOP र हालसाविक परिपत्र संग्रह)।',
+    description: '१०.१. सुकुम्बासी समस्या समाधान आयोगका कार्यादेशहरू, १०.२. भूमि शब्दकोश (तेस्रो संशोधन २०७७) तथा १०.३. नेपाली बृहत् शब्दकोश (नेपाल प्रज्ञा-प्रतिष्ठानद्वारा प्रकाशित)।',
   },
   {
     id: 'folder-11',
@@ -476,6 +478,7 @@ export default function App() {
   const [rawFirestorePdfSummaries, setRawFirestorePdfSummaries] = useState<StoredPdfSummaryRecord[]>([]);
   const [rawFirestoreDafaSummaries, setRawFirestoreDafaSummaries] = useState<StoredDafaSummaryRecord[]>([]);
   const [updafaInventory, setUpdafaInventory] = useState<PdfUpdafaInventoryRecord[]>([]);
+  const [sabdakoshEntries, setSabdakoshEntries] = useState<SabdakoshEntry[]>([]);
   const [scanningUpdafaInventory, setScanningUpdafaInventory] = useState<boolean>(false);
   const [syncingToFirestore, setSyncingToFirestore] = useState<boolean>(false);
   const [recoveringFromFirestore, setRecoveringFromFirestore] = useState<boolean>(false);
@@ -548,9 +551,25 @@ export default function App() {
         setUpdafaInventory(inventory);
         return inventory;
       });
+      const sabdakoshPromise = fetchSabdakoshFromTursoOrStatic({
+        forceRefresh,
+        onBackgroundUpdate: updatedEntries => setSabdakoshEntries(updatedEntries),
+      }).then(res => {
+        setSabdakoshEntries(res.entries);
+        return res.entries;
+      });
 
-      const [pdfs, dafas] = await Promise.all([pdfPromise, dafaPromise, invPromise]);
-      return { pdfsCount: pdfs.length, dafasCount: dafas.length };
+      const [pdfs, dafas, _, sabdakosh] = await Promise.all([
+        pdfPromise,
+        dafaPromise,
+        invPromise,
+        sabdakoshPromise,
+      ]);
+      return {
+        pdfsCount: pdfs.length,
+        dafasCount: dafas.length,
+        sabdakoshCount: sabdakosh.length,
+      };
     } catch {
       // Gracefully ignore offline/initial transient read failures
       return null;
@@ -586,12 +605,12 @@ export default function App() {
   const handleRecoverFromFirestore = useCallback(async () => {
     if (recoveringFromFirestore) return;
     setRecoveringFromFirestore(true);
-    setFirestoreSyncStatus('Turso + GitHub बाट सबै PDF र दफा सारांश रिकभर हुँदैछ...');
+    setFirestoreSyncStatus('Turso + GitHub बाट सबै PDF, दफा र शब्दकोश सारांश रिकभर हुँदैछ...');
     try {
       const res = await refreshMasterStore(true);
       if (res) {
         setFirestoreSyncStatus(
-          `Turso + GitHub बाट ${toDevaDigits(res.pdfsCount)} PDF सारांश र ${toDevaDigits(res.dafasCount)} दफा सारांश सफलतापूर्वक रिकभर गरियो!`
+          `Turso + GitHub बाट ${toDevaDigits(res.pdfsCount)} PDF सारांश, ${toDevaDigits(res.dafasCount)} दफा सारांश र ${toDevaDigits(res.sabdakoshCount)} शब्दकोश शब्द सफलतापूर्वक रिकभर गरियो!`
         );
       } else {
         setFirestoreSyncStatus('Turso + GitHub बाट सारांश रिकभर गर्न सकिएन — कृपया एकछिन पछि पुन: प्रयास गर्नुहोस्।');
@@ -918,6 +937,14 @@ export default function App() {
         void refreshSubmissionsAndApproved(user, authorized);
       }
     });
+    const onGlobalAuthError = (ev: Event) => {
+      if (!active) return;
+      const msg = String((ev as CustomEvent<string>).detail || '').trim();
+      if (msg) {
+        setAuthErrorMessage(msg);
+      }
+    };
+    window.addEventListener(AUTH_ERROR_EVENT, onGlobalAuthError);
     void getRedirectResult(auth)
       .catch((err: any) => {
         if (!active) return;
@@ -926,6 +953,10 @@ export default function App() {
         if (code === 'auth/unauthorized-domain') {
           setAuthErrorMessage(
             `यो डोमेन (${host}) Firebase Authorized Domains मा थपिएको छैन। Firebase Console → Authentication → Settings → Authorized domains मा "${host}" थप्नुहोस्।`
+          );
+        } else if (code === 'auth/network-request-failed') {
+          setAuthErrorMessage(
+            'नेटवर्क ढिलो वा अवरुद्ध भएकोले Google Sign-In पूरा हुन सकेन (auth/network-request-failed)। कृपया इन्टरनेट जडान जाँच गरी पुनः प्रयास गर्नुहोस्।'
           );
         } else if (code && code !== 'auth/popup-closed-by-user') {
           setAuthErrorMessage(
@@ -938,6 +969,7 @@ export default function App() {
     return () => {
       active = false;
       unsub();
+      window.removeEventListener(AUTH_ERROR_EVENT, onGlobalAuthError);
     };
   }, [refreshMasterStore]);
 
@@ -2070,6 +2102,7 @@ export default function App() {
           documents={documents}
           cachedDafaMap={cachedDafaMap}
           cachedPdfSummaries={cachedPdfSummaries}
+          sabdakoshEntries={sabdakoshEntries}
           onOpenModal={handleOpenModal}
           onOpenPdf={handleOpenPdf}
           onOpenMdSync={handleOpenInMdSync}
@@ -2257,6 +2290,7 @@ export default function App() {
             documents={documents}
             cachedDafaMap={cachedDafaMap}
             cachedPdfSummaries={cachedPdfSummaries}
+            sabdakoshEntries={sabdakoshEntries}
             docStatusByPath={summaryCoverage.docStatusByPath}
             folderStatus={
               summaryCoverage.folderStatusByName.get(activeFolderConfig.folderName) ||
@@ -2420,6 +2454,10 @@ export default function App() {
                   }}
                   onScanUpdafaInventory={handleScanUpdafaInventory}
                   scanningUpdafaInventory={scanningUpdafaInventory}
+                  sabdakoshEntries={sabdakoshEntries}
+                  onRefreshSabdakosh={async (force = true) => {
+                    await refreshMasterStore(force);
+                  }}
                 />
               </Suspense>
             )}
@@ -2605,11 +2643,13 @@ export default function App() {
             }}
             target={externalAiTarget}
             currentUser={currentUser}
+            documents={documents}
             allRows={allRows}
             cachedDafaSummaries={cachedDafaSummaries}
             updafaInventory={updafaInventory}
             onRowsSaved={handleExternalAiRowsSaved}
             onDafasSaved={handleDafasSaved}
+            onPdfSaved={handlePdfsSaved}
           />
         </Suspense>
       )}

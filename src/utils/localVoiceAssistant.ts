@@ -545,7 +545,14 @@ async function extractPdfPageTextClientOrServer(pdfPath: string, pageNum: number
     const candidates = getPdfCandidateUrls(pdfPath);
     for (const url of candidates.slice(0, 2)) {
       try {
-        const loadingTask = pdfjsLib.getDocument({ url, disableAutoFetch: true, disableStream: false });
+        const loadingTask = pdfjsLib.getDocument({
+          url,
+          disableAutoFetch: true,
+          disableStream: false,
+          cMapUrl: '/pdfjs/cmaps/',
+          cMapPacked: true,
+          standardFontDataUrl: '/pdfjs/standard_fonts/',
+        });
         const pdfDoc = await loadingTask.promise;
         const safePage = Math.max(1, Math.min(pageNum, pdfDoc.numPages || 1));
         const page = await pdfDoc.getPage(safePage);

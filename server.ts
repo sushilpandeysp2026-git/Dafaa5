@@ -78,6 +78,7 @@ import saveSummaryApiHandler from './api/save-summary.js';
 import dailyBackupApiHandler from './api/daily-backup.js';
 import userGeminiKeyApiHandler from './api/user-gemini-key.js';
 import updafaInventoryApiHandler from './api/updafa-inventory.js';
+import sabdakoshApiHandler from './api/sabdakosh.js';
 import {
   getUserSavedGeminiKeySecret,
   verifyFirebaseTokenAndResolveRole,
@@ -682,6 +683,9 @@ app.get('/api/pdf-proxy', async (req, res) => {
     const isDownload = req.query.download === '1';
     const downloadName = path.basename(pdfPath).replace(/["\r\n]/g, '');
 
+    const stat = fs.statSync(filePath);
+    const etag = `W/"${stat.size}-${Math.floor(stat.mtimeMs)}"`;
+
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader(
       'Content-Disposition',
@@ -692,12 +696,14 @@ app.get('/api/pdf-proxy', async (req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader(
       'Access-Control-Expose-Headers',
-      'Accept-Ranges, Content-Range, Content-Length'
+      'Accept-Ranges, Content-Range, Content-Length, ETag'
     );
-    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.setHeader('ETag', etag);
+    res.setHeader('Last-Modified', stat.mtime.toUTCString());
+    res.setHeader('Cache-Control', 'public, max-age=86400, stale-while-revalidate=604800');
     res.setHeader('X-PDF-Source', source === 'github' ? 'remote' : source);
 
-    return res.sendFile(filePath, err => {
+    return res.sendFile(filePath, { etag: false, lastModified: false }, err => {
       if (err && !res.headersSent) {
         const code = (err as any)?.code;
         if (code !== 'ECONNABORTED' && code !== 'ERR_STREAM_PREMATURE_CLOSE') {
@@ -1178,6 +1184,14 @@ app.post('/api/updafa-inventory/scan', async (req, res) => {
         : 500;
     return res.status(status).json({ success: false, error: msg });
   }
+});
+
+// 4g. Sabdakosh Dictionary Endpoints (Turso + JSON + GitHub Sync + External AI Extractor)
+app.all('/api/sabdakosh', async (req, res) => {
+  return sabdakoshApiHandler(req, res);
+});
+app.all('/api/sabdakosh/*', async (req, res) => {
+  return sabdakoshApiHandler(req, res);
 });
 
 // Ensure unmatched /api/* routes never fall back to HTML

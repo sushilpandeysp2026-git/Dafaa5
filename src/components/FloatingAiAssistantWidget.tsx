@@ -1641,6 +1641,10 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
                           params: {
                             pdfPath: docItem.pdfPath,
                             page: docItem.page || '1',
+                            sectionQuery:
+                              docItem.sectionSummaryLabel?.split(',')[0]?.trim() ||
+                              lastTranscript ||
+                              '',
                             language: lastReplyLang,
                           },
                           matchedPdfPath: docItem.pdfPath,

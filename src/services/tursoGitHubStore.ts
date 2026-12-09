@@ -7,6 +7,10 @@ import {
   fetchGitHubWithSmartAuth,
   resolveGitHubToken,
 } from './githubAuthHelper.js';
+import {
+  dehydrateSabdakoshEntryForStorage,
+  hydrateSabdakoshEntries,
+} from '../utils/sabdakoshSearch.js';
 import type {
   ApprovedRepoDocumentEntry,
   DafaSummaryItem,
@@ -16,6 +20,8 @@ import type {
   PdfSummaryMode,
   PdfSummarySectionItem,
   PdfUpdafaInventoryRecord,
+  SabdakoshDataset,
+  SabdakoshEntry,
   SectionUpdafaCountEntry,
   StoredDafaSummaryRecord,
   StoredPdfSummaryRecord,
@@ -443,6 +449,23 @@ export async function ensureTursoSchema(): Promise<Client> {
         per_section_json TEXT NOT NULL DEFAULT '{}',
         updated_at TEXT NOT NULL
       )`,
+      `CREATE TABLE IF NOT EXISTS sabdakosh_entries (
+        id TEXT PRIMARY KEY NOT NULL,
+        word TEXT NOT NULL,
+        romanized TEXT NOT NULL DEFAULT '',
+        english_term TEXT NOT NULL DEFAULT '',
+        meaning_nepali TEXT NOT NULL,
+        category TEXT NOT NULL DEFAULT '',
+        reference_law TEXT NOT NULL DEFAULT '',
+        pdf_name TEXT NOT NULL DEFAULT '',
+        pdf_path TEXT NOT NULL DEFAULT '',
+        page TEXT NOT NULL DEFAULT '',
+        examples_json TEXT NOT NULL DEFAULT '[]',
+        updated_by_uid TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_sabdakosh_word ON sabdakosh_entries(word)`,
     ];
     await client.batch(statements, 'write');
     try {
@@ -640,7 +663,8 @@ function mirrorJsonToLocalAndPublic(repoRelPath: string, serializedJson: string)
   if (
     repoRelPath === 'data/summaries.json' ||
     repoRelPath === 'data/pdfs.json' ||
-    repoRelPath === 'data/updafa_inventory.json'
+    repoRelPath === 'data/updafa_inventory.json' ||
+    repoRelPath === 'data/sabdakosh.json'
   ) {
     try {
       const publicPath = path.resolve(process.cwd(), 'public', repoRelPath);
@@ -657,8 +681,9 @@ async function commitJsonFileToGitHub(
   payload: unknown,
   commitMessage: string
 ): Promise<GitHubSyncResult> {
-  const isLargeSummariesFile = repoRelPath === 'data/summaries.json';
-  const serializedJson = isLargeSummariesFile
+  const isLargeCompactFile =
+    repoRelPath === 'data/summaries.json' || repoRelPath === 'data/sabdakosh.json';
+  const serializedJson = isLargeCompactFile
     ? JSON.stringify(payload)
     : `${JSON.stringify(payload, null, 2)}\n`;
   mirrorJsonToLocalAndPublic(repoRelPath, serializedJson);
@@ -2681,4 +2706,333 @@ export async function deleteUserGeminiKey(
     }
     writeLocalUserKeysMap(localMap);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Sabdakosh Dictionary Store (Turso + data/sabdakosh.json + GitHub Sync)
+// ---------------------------------------------------------------------------
+
+function rowToSabdakoshEntry(row: Record<string, any>): SabdakoshEntry {
+  let examples: string[] = [];
+  try {
+    const raw = String(row.examples_json || '[]');
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      examples = parsed.map(String);
+    }
+  } catch {
+    examples = [];
+  }
+
+  return {
+    id: String(row.id || ''),
+    word: String(row.word || ''),
+    romanized: row.romanized ? String(row.romanized) : undefined,
+    englishTerm: row.english_term ? String(row.english_term) : undefined,
+    meaningNepali: String(row.meaning_nepali || ''),
+    category: row.category ? String(row.category) : undefined,
+    referenceLaw: row.reference_law ? String(row.reference_law) : undefined,
+    pdfName: row.pdf_name ? String(row.pdf_name) : undefined,
+    pdfPath: row.pdf_path ? String(row.pdf_path) : undefined,
+    page: row.page ? String(row.page) : undefined,
+    examples,
+    updatedByUid: row.updated_by_uid ? String(row.updated_by_uid) : undefined,
+    createdAt: row.created_at ? String(row.created_at) : undefined,
+    updatedAt: row.updated_at ? String(row.updated_at) : undefined,
+  };
+}
+
+export async function readSabdakoshFromTurso(options?: {
+  tursoOnly?: boolean;
+}): Promise<{
+  tursoConfigured: boolean;
+  source: 'turso' | 'github';
+  totalEntries: number;
+  sourcePdfName?: string;
+  sourcePdfPath?: string;
+  entries: SabdakoshEntry[];
+}> {
+  if (options?.tursoOnly) {
+    if (!isTursoConfigured()) {
+      return {
+        tursoConfigured: false,
+        source: 'github',
+        totalEntries: 0,
+        entries: [],
+      };
+    }
+    try {
+      const rs = await runTursoRead(client =>
+        client.execute(`SELECT * FROM sabdakosh_entries ORDER BY word ASC`)
+      );
+      const tursoEntries = hydrateSabdakoshEntries(
+        rs.rows.map(r => rowToSabdakoshEntry(r as Record<string, any>))
+      );
+      return {
+        tursoConfigured: true,
+        source: 'turso',
+        totalEntries: tursoEntries.length,
+        sourcePdfName: tursoEntries[0]?.pdfName,
+        sourcePdfPath: tursoEntries[0]?.pdfPath,
+        entries: tursoEntries,
+      };
+    } catch (err) {
+      console.warn('[Turso sabdakosh tursoOnly read failed]', err);
+      return {
+        tursoConfigured: true,
+        source: 'turso',
+        totalEntries: 0,
+        entries: [],
+      };
+    }
+  }
+
+  const fallback = await readFallbackJsonFromGitHubOrLocal<SabdakoshDataset>('data/sabdakosh.json');
+  const fallbackEntries = hydrateSabdakoshEntries(
+    Array.isArray(fallback?.entries) ? fallback.entries : []
+  );
+
+  if (isTursoConfigured()) {
+    try {
+      const rs = await runTursoRead(client =>
+        client.execute(`SELECT * FROM sabdakosh_entries ORDER BY word ASC`)
+      );
+      const tursoEntries = hydrateSabdakoshEntries(
+        rs.rows.map(r => rowToSabdakoshEntry(r as Record<string, any>))
+      );
+      if (tursoEntries.length > 0) {
+        const mergedById = new Map<string, SabdakoshEntry>();
+        for (const f of fallbackEntries) {
+          if (f?.id) mergedById.set(f.id, f);
+        }
+        for (const t of tursoEntries) {
+          if (t?.id) mergedById.set(t.id, t);
+        }
+        const entries = Array.from(mergedById.values());
+        return {
+          tursoConfigured: true,
+          source: 'turso',
+          totalEntries: entries.length,
+          sourcePdfName: tursoEntries[0]?.pdfName || fallback?.sourcePdfName,
+          sourcePdfPath: tursoEntries[0]?.pdfPath || fallback?.sourcePdfPath,
+          entries,
+        };
+      }
+    } catch (err) {
+      console.warn('[Turso sabdakosh read failed, falling back to JSON]', err);
+    }
+  }
+
+  return {
+    tursoConfigured: isTursoConfigured(),
+    source: 'github',
+    totalEntries: fallbackEntries.length,
+    sourcePdfName: fallback?.sourcePdfName,
+    sourcePdfPath: fallback?.sourcePdfPath,
+    entries: fallbackEntries,
+  };
+}
+
+export async function upsertSabdakoshEntriesToTursoAndGitHub(
+  rawEntries: Partial<SabdakoshEntry>[],
+  options?: {
+    sourcePdfName?: string;
+    sourcePdfPath?: string;
+    updatedByUid?: string;
+    skipGitHubSync?: boolean;
+    commitMessage?: string;
+  }
+): Promise<{
+  savedCount: number;
+  totalEntries: number;
+  githubSync?: GitHubSyncResult;
+}> {
+  const nowIso = new Date().toISOString();
+  const normalized: SabdakoshEntry[] = [];
+
+  for (const item of rawEntries) {
+    const rawWord = String(item.word || '').trim();
+    if (!rawWord) continue;
+    const cleanWord = clampStr(rawWord, 200);
+    const cleanMeaning = String(item.meaningNepali || '').trim();
+    if (!cleanMeaning) continue;
+
+    const id = item.id && item.id.trim()
+      ? clampStr(item.id.trim(), 120)
+      : `sab_${crypto.createHash('sha256').update(cleanWord).digest('hex').slice(0, 16)}`;
+
+    normalized.push({
+      id,
+      word: cleanWord,
+      romanized: item.romanized ? clampStr(item.romanized, 200) : undefined,
+      englishTerm: item.englishTerm ? clampStr(item.englishTerm, 200) : undefined,
+      meaningNepali: cleanMeaning,
+      category: item.category ? clampStr(item.category, 120) : undefined,
+      referenceLaw: item.referenceLaw ? clampStr(item.referenceLaw, 300) : undefined,
+      pdfName: item.pdfName ? clampStr(item.pdfName, 300) : options?.sourcePdfName,
+      pdfPath: item.pdfPath ? clampStr(item.pdfPath, 500) : options?.sourcePdfPath,
+      page: item.page ? clampStr(item.page, 40) : undefined,
+      examples: Array.isArray(item.examples) ? item.examples.map(s => clampStr(s, 400)) : [],
+      updatedByUid: item.updatedByUid || options?.updatedByUid || '',
+      createdAt: item.createdAt || nowIso,
+      updatedAt: nowIso,
+    });
+  }
+
+  if (normalized.length === 0) {
+    const current = await readSabdakoshFromTurso();
+    return { savedCount: 0, totalEntries: current.totalEntries };
+  }
+
+  if (isTursoConfigured()) {
+    const client = await ensureTursoSchema();
+    const stmts: InStatement[] = normalized.map(e => ({
+      sql: `INSERT INTO sabdakosh_entries (
+              id, word, romanized, english_term, meaning_nepali,
+              category, reference_law, pdf_name, pdf_path, page,
+              examples_json, updated_by_uid, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+              word = excluded.word,
+              romanized = excluded.romanized,
+              english_term = excluded.english_term,
+              meaning_nepali = excluded.meaning_nepali,
+              category = excluded.category,
+              reference_law = excluded.reference_law,
+              pdf_name = CASE WHEN excluded.pdf_name != '' THEN excluded.pdf_name ELSE sabdakosh_entries.pdf_name END,
+              pdf_path = CASE WHEN excluded.pdf_path != '' THEN excluded.pdf_path ELSE sabdakosh_entries.pdf_path END,
+              page = excluded.page,
+              examples_json = excluded.examples_json,
+              updated_by_uid = excluded.updated_by_uid,
+              updated_at = excluded.updated_at`,
+      args: [
+        e.id,
+        e.word,
+        e.romanized || '',
+        e.englishTerm || '',
+        e.meaningNepali,
+        e.category || '',
+        e.referenceLaw || '',
+        e.pdfName || '',
+        e.pdfPath || '',
+        e.page || '',
+        JSON.stringify(e.examples || []),
+        e.updatedByUid || '',
+        e.createdAt || nowIso,
+        e.updatedAt || nowIso,
+      ],
+    }));
+
+    const CHUNK = 40;
+    for (let i = 0; i < stmts.length; i += CHUNK) {
+      await client.batch(stmts.slice(i, i + CHUNK), 'write');
+    }
+  }
+
+  // Merge with existing fallback JSON to preserve all entries
+  const existing = await readSabdakoshFromTurso();
+  const entryMap = new Map<string, SabdakoshEntry>();
+  for (const prev of existing.entries) {
+    if (prev?.id) entryMap.set(prev.id, prev);
+    else if (prev?.word) entryMap.set(`w_${prev.word}`, prev);
+  }
+  for (const next of normalized) {
+    entryMap.set(next.id, next);
+  }
+
+  const allEntries = Array.from(entryMap.values()).map(dehydrateSabdakoshEntryForStorage);
+
+  const dataset: SabdakoshDataset = {
+    updatedAt: nowIso,
+    source: 'Turso LibSQL + Nepal Legal Portal Sabdakosh Store',
+    totalEntries: allEntries.length,
+    sourcePdfName: options?.sourcePdfName || existing.sourcePdfName || 'भूमि शब्दकोश(तेस्रो संसोधन २०७७), २०७०-१०-०१.pdf',
+    sourcePdfPath:
+      options?.sourcePdfPath ||
+      existing.sourcePdfPath ||
+      'pdfs/१०. कानुनी संगालो/१०.२. भूमि शब्दकोश २०७७/भूमि शब्दकोश(तेस्रो संसोधन २०७७), २०७०-१०-०१.pdf',
+    entries: allEntries,
+  };
+
+  mirrorJsonToLocalAndPublic('data/sabdakosh.json', JSON.stringify(dataset));
+
+  let githubSync: GitHubSyncResult | undefined;
+  if (!options?.skipGitHubSync) {
+    githubSync = await commitJsonFileToGitHub(
+      'data/sabdakosh.json',
+      dataset,
+      options?.commitMessage ||
+        `Update data/sabdakosh.json (${allEntries.length} words synced with Turso)`
+    );
+  }
+
+  return {
+    savedCount: normalized.length,
+    totalEntries: allEntries.length,
+    githubSync,
+  };
+}
+
+export async function deleteSabdakoshEntryFromTursoAndGitHub(
+  id: string,
+  options?: { skipGitHubSync?: boolean }
+): Promise<{ deleted: boolean; totalEntries: number; githubSync?: GitHubSyncResult }> {
+  const cleanId = clampStr(id, 120);
+  if (!cleanId) return { deleted: false, totalEntries: 0 };
+
+  if (isTursoConfigured()) {
+    const client = await ensureTursoSchema();
+    await client.execute({
+      sql: `DELETE FROM sabdakosh_entries WHERE id = ?`,
+      args: [cleanId],
+    });
+  }
+
+  const existing = await readSabdakoshFromTurso();
+  const nextEntries = existing.entries
+    .filter(e => e.id !== cleanId)
+    .map(dehydrateSabdakoshEntryForStorage);
+
+  const dataset: SabdakoshDataset = {
+    updatedAt: new Date().toISOString(),
+    source: 'Turso LibSQL + Nepal Legal Portal Sabdakosh Store',
+    totalEntries: nextEntries.length,
+    sourcePdfName: existing.sourcePdfName,
+    sourcePdfPath: existing.sourcePdfPath,
+    entries: nextEntries,
+  };
+
+  mirrorJsonToLocalAndPublic('data/sabdakosh.json', JSON.stringify(dataset));
+
+  let githubSync: GitHubSyncResult | undefined;
+  if (!options?.skipGitHubSync) {
+    githubSync = await commitJsonFileToGitHub(
+      'data/sabdakosh.json',
+      dataset,
+      `Delete entry ${cleanId} from data/sabdakosh.json (${nextEntries.length} remaining)`
+    );
+  }
+
+  return { deleted: true, totalEntries: nextEntries.length, githubSync };
+}
+
+export async function syncSabdakoshToGitHub(
+  commitMessage?: string
+): Promise<GitHubSyncResult> {
+  const current = await readSabdakoshFromTurso();
+  const storageEntries = current.entries.map(dehydrateSabdakoshEntryForStorage);
+  const dataset: SabdakoshDataset = {
+    updatedAt: new Date().toISOString(),
+    source: 'Turso LibSQL + Nepal Legal Portal Sabdakosh Store',
+    totalEntries: storageEntries.length,
+    sourcePdfName: current.sourcePdfName,
+    sourcePdfPath: current.sourcePdfPath,
+    entries: storageEntries,
+  };
+  mirrorJsonToLocalAndPublic('data/sabdakosh.json', JSON.stringify(dataset));
+  return commitJsonFileToGitHub(
+    'data/sabdakosh.json',
+    dataset,
+    commitMessage || `Sync data/sabdakosh.json to GitHub (${storageEntries.length} dictionary entries)`
+  );
 }

@@ -55,6 +55,14 @@ export function expandPdfPathAliases(pdfPath: string): string[] {
     );
     rawSet.add('pdfs/४. नियमावली/वन नियमावली (तेस्रो संसोधन २०८२) २०७९, २०८२-१०-०८.pdf');
   }
+  if (clean.includes('भूमि सम्बन्धी (एक्काइसौ संसोधन) नियमहरु २०२१')) {
+    rawSet.add(
+      'pdfs/४. नियमावली/भूमि सम्बन्धी (एक्काइसौ संसोधन) नियमहरु २०२१, २०८३-०२-११.pdf.pdf'
+    );
+    rawSet.add(
+      'pdfs/११. जोड्नु पर्ने कानुन/११.१. भुमि आयोग हाल/भूमि सम्बन्धी (एक्काइसौ संसोधन) नियमहरु २०२१, २०८३-०२-११.pdf.pdf'
+    );
+  }
 
   for (const p of Array.from(rawSet)) {
     // Bidirectional Folder 1 name normalization

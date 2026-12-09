@@ -1403,7 +1403,7 @@ ${rightPageState.text ? `मूल पृष्ठ अंश:\n${rightPageState.
               </button>
             </div>
           </div>
-          <div className="h-[520px] bg-slate-100">
+          <div className="h-[520px] sm:h-[680px] bg-slate-100">
             {pdfPreviewSide === 'left' && leftRow ? (
               <PdfCanvasViewer
                 pdfPath={leftDocPath}

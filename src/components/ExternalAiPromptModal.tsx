@@ -18,10 +18,13 @@ import type { User } from 'firebase/auth';
 import type {
   ApprovedRepoDocumentEntry,
   DafaSummaryItem,
+  DocumentSummary,
   ExternalAiModalTarget,
   LegalRow,
+  PdfSummaryResult,
   PdfUpdafaInventoryRecord,
   StoredDafaSummaryRecord,
+  StoredPdfSummaryRecord,
 } from '../types';
 import { FontSizeScope } from '../context/FontSizeContext';
 import { FontSizeControls } from './FontSizeControls';
@@ -31,6 +34,7 @@ import { canonicalPdfKey, isAnusuchiRow } from '../utils/urlUtils';
 import {
   buildCanonicalSectionKey,
   buildDafaSummaryDocId,
+  buildPdfSummaryDocId,
   normalizeSectionLookupKey,
 } from '../utils/summaryDocIds';
 import {
@@ -38,8 +42,12 @@ import {
   isDirtyOrIncompleteDafaRecord,
   parseExternalAiJsonWithRecovery,
   sanitizeDafaSummaryItem,
+  sanitizePdfSummaryResult,
 } from '../utils/summarySanitizer';
-import { saveDafaSummariesAcrossFoldersToTurso } from '../services/tursoSummaryStore';
+import {
+  saveDafaSummariesAcrossFoldersToTurso,
+  savePdfSummaryAcrossFoldersToTurso,
+} from '../services/tursoSummaryStore';
 import {
   computeChunkPageRange,
   computeSectionRangeLabel,
@@ -53,6 +61,7 @@ interface ExternalAiPromptModalProps {
   onClose: () => void;
   target: ExternalAiModalTarget | null;
   currentUser: User | null;
+  documents?: DocumentSummary[];
   allRows?: LegalRow[];
   cachedDafaSummaries?: StoredDafaSummaryRecord[];
   updafaInventory?: PdfUpdafaInventoryRecord[];
@@ -63,6 +72,7 @@ interface ExternalAiPromptModalProps {
     savedDafas?: StoredDafaSummaryRecord[]
   ) => void;
   onDafasSaved?: (records: StoredDafaSummaryRecord[]) => void;
+  onPdfSaved?: (records: StoredPdfSummaryRecord[]) => void;
 }
 
 function stripJsonCodeFences(raw: string): string {
@@ -79,15 +89,20 @@ export const ExternalAiPromptModal: React.FC<ExternalAiPromptModalProps> = ({
   onClose,
   target,
   currentUser,
+  documents = [],
   allRows = [],
   cachedDafaSummaries = [],
   updafaInventory = [],
   onRowsSaved,
   onDafasSaved,
+  onPdfSaved,
 }) => {
   const [activeTab, setActiveTab] = useState<'prompt' | 'import_json'>('prompt');
-  const [preset, setPreset] = useState<PromptPreset>('ten_col');
+  const [preset, setPreset] = useState<PromptPreset>(() =>
+    /शब्दकोश|पुस्तक|डिक्सनरी|dictionary/i.test(target?.pdfName || '') ? 'summary_ne' : 'ten_col'
+  );
   const [includeSubclauseSummaryInJson, setIncludeSubclauseSummaryInJson] = useState<boolean>(true);
+  const [includePdfSummaryJsonFormat, setIncludePdfSummaryJsonFormat] = useState<boolean>(true);
   const [showAutoPromptInImportTab, setShowAutoPromptInImportTab] = useState<boolean>(false);
   const [copiedImportPrompt, setCopiedImportPrompt] = useState<boolean>(false);
   const [extraNote, setExtraNote] = useState('');
@@ -440,6 +455,49 @@ ${sourceLine}${invLine}${chunkHeaderLine}${hintBlock}
       return buildJsonWithSubclausePrompt(docLabel, folderLine, sourceLine, extraLine, true);
     }
 
+    if (includePdfSummaryJsonFormat) {
+      return `मलाई “${docLabel}” PDF दस्तावेजको पूर्ण अध्ययन गरी शुद्ध नेपाली देवनागरी (Devanagari) मा कार्यकारी सारांश निकाली निम्न JSON ढाँचामा मात्र उत्तर दिनुहोस् ताकि पोर्टलमा सिधै Import गर्न सकियोस् (कुनै अतिरिक्त व्याख्या नलेख्नुहोस्):
+
+${folderLine}
+${sourceLine}
+
+आवश्यक JSON ढाँचा:
+\`\`\`json
+{
+  "pdfSummaries": [
+    {
+      "documentTitle": "${docLabel.replace(/\.pdf$/i, '')}",
+      "overview": "दस्तावेजको मूल उद्देश्य, प्रकाशक/प्राधिकार, संस्करण, दायरा र समग्र निचोड ३–५ स्पष्ट नेपाली वाक्यमा",
+      "analyzedRange": "पूरा कागजात",
+      "keyPoints": [
+        "मुख्य व्यवस्था वा विशेषता १",
+        "मुख्य व्यवस्था वा विशेषता २ (कम्तीमा ५ देखि १० बुँदामा)"
+      ],
+      "importantSections": [
+        {
+          "reference": "दफा/अध्याय/खण्ड वा वर्ण नाम",
+          "title": "शीर्षक",
+          "summary": "यस खण्डको स्पष्ट नेपाली सारांश",
+          "page": "पृष्ठ संख्या (देवनागरी अंकमा)"
+        }
+      ],
+      "complianceAndDeadlines": [
+        "पालना गर्नुपर्ने कर्तव्य, हदम्याद वा उपयोग निर्देश (नभए सन्दर्भ नोट)"
+      ],
+      "schedulesOverview": [
+        "अनुसूची वा परिशिष्टहरूको संक्षिप्त विवरण (नभए 'यस कागजातमा छुट्टै अनुसूची छैन' लेख्नुहोस्)"
+      ]
+    }
+  ]
+}
+\`\`\`
+
+नियमहरू:
+१. सबै सारांश शुद्ध नेपाली युनिकोड (देवनागरी) मा तयार पार्नुहोस् (Preeti/Font कोड नराख्नुहोस्)।
+२. पृष्ठ संख्या PDF मा देखिए अनुसार देवनागरी अंक (१, २, ३...) मा राख्नुहोस्।
+३. Output केवल valid JSON (\`\`\`json ... \`\`\`) मा दिनुहोस्।${extraLine}`;
+    }
+
     return `“${docLabel}” कानुनी दस्तावेजको दफा र उपदफा दुवै समेटिएको विस्तृत र सरल नेपाली सारांश तयार पार्नुहोस्।
 
 ${folderLine}
@@ -456,6 +514,7 @@ ${sourceLine}
     preset,
     extraNote,
     includeSubclauseSummaryInJson,
+    includePdfSummaryJsonFormat,
     docRows,
     docInventory,
     chunkedTargetRows,
@@ -470,6 +529,8 @@ ${sourceLine}
       return {
         valid: false,
         rows: [] as Array<Partial<LegalRow>>,
+        pdfSummaryItems: [] as any[],
+        isPdfSummaryImport: false,
         isSummaryOnlyObject: false,
         summaryCount: 0,
         updafaCount: 0,
@@ -489,6 +550,41 @@ ${sourceLine}
           Array.isArray(parsed.dafa_summaries) ||
           Array.isArray(parsed.updafaSummaries) ||
           Array.isArray(parsed.updafa_summaries));
+
+      const pdfSummaryArr =
+        parsed && !Array.isArray(parsed) && typeof parsed === 'object'
+          ? Array.isArray(parsed.pdfSummaries) && parsed.pdfSummaries.length > 0
+            ? parsed.pdfSummaries
+            : Array.isArray(parsed.pdf_summaries) && parsed.pdf_summaries.length > 0
+            ? parsed.pdf_summaries
+            : !isHubObj &&
+              !Array.isArray(parsed.legalRows) &&
+              !Array.isArray(parsed.rows) &&
+              !('section_id' in parsed) &&
+              !('sectionId' in parsed) &&
+              !('anusuchi_id' in parsed) &&
+              !('anusuchiId' in parsed) &&
+              (typeof parsed.overview === 'string' ||
+                Array.isArray(parsed.keyPoints) ||
+                Array.isArray(parsed.key_points))
+            ? [parsed]
+            : null
+          : null;
+
+      if (pdfSummaryArr && pdfSummaryArr.length > 0) {
+        return {
+          valid: true,
+          rows: [],
+          pdfSummaryItems: pdfSummaryArr,
+          isPdfSummaryImport: true,
+          isSummaryOnlyObject: true,
+          summaryCount: pdfSummaryArr.length,
+          updafaCount: 0,
+          recoveredFromTruncation: recovery.recoveredFromTruncation,
+          cutoffSectionHint: recovery.cutoffSectionHint || '',
+          error: '',
+        };
+      }
 
       const isSingleDafaObj =
         parsed &&
@@ -530,23 +626,18 @@ ${sourceLine}
         : null;
 
       if (!arr || arr.length === 0) {
-        const hasOnlyPdfSummaries =
-          parsed &&
-          !Array.isArray(parsed) &&
-          typeof parsed === 'object' &&
-          ((Array.isArray(parsed.pdfSummaries) && parsed.pdfSummaries.length > 0) ||
-            (Array.isArray(parsed.pdf_summaries) && parsed.pdf_summaries.length > 0));
         return {
           valid: false,
           rows: [],
+          pdfSummaryItems: [],
+          isPdfSummaryImport: false,
           isSummaryOnlyObject: false,
           summaryCount: 0,
           updafaCount: 0,
           recoveredFromTruncation: false,
           cutoffSectionHint: '',
-          error: hasOnlyPdfSummaries
-            ? 'यसमा समग्र PDF सारांश (pdfSummaries) मात्र छ — कृपया मास्टर सारांश हबको JSON Import बाट सेभ गर्नुहोस्।'
-            : 'JSON Array भित्र कम्तीमा १ दफा, उपदफा वा अनुसूची रेकर्ड हुनुपर्छ।',
+          error:
+            'JSON भित्र कम्तीमा १ दफा/उपदफा रेकर्ड वा पूर्ण PDF सारांश (overview / keyPoints) हुनुपर्छ।',
         };
       }
       const summaryCount = arr.filter(
@@ -574,6 +665,8 @@ ${sourceLine}
       return {
         valid: true,
         rows: arr as Array<Partial<LegalRow>>,
+        pdfSummaryItems: [],
+        isPdfSummaryImport: false,
         isSummaryOnlyObject: isSummaryOnly,
         summaryCount,
         updafaCount,
@@ -585,12 +678,15 @@ ${sourceLine}
       return {
         valid: false,
         rows: [],
+        pdfSummaryItems: [],
+        isPdfSummaryImport: false,
         isSummaryOnlyObject: false,
         summaryCount: 0,
         updafaCount: 0,
         recoveredFromTruncation: false,
         cutoffSectionHint: '',
-        error: 'अमान्य JSON ढाँचा। बाह्य AI ले दिएको पूरा [...] JSON Array वा { dafaSummaries: [...] } पेस्ट गर्नुहोस्।',
+        error:
+          'अमान्य JSON ढाँचा। बाह्य AI ले दिएको पूरा [...] JSON Array, { pdfSummaries: [...] } वा { dafaSummaries: [...] } पेस्ट गर्नुहोस्।',
       };
     }
   }, [jsonInput, docRows.length]);
@@ -612,13 +708,106 @@ ${sourceLine}
       setSaveMessage({ type: 'err', text: 'डेटा सेभ गर्न Owner वा Admin लगइन आवश्यक छ।' });
       return;
     }
-    if (!parsedJsonPreview.valid || parsedJsonPreview.rows.length === 0) {
+    if (
+      !parsedJsonPreview.valid ||
+      (parsedJsonPreview.rows.length === 0 && parsedJsonPreview.pdfSummaryItems.length === 0)
+    ) {
       setSaveMessage({
         type: 'err',
         text: parsedJsonPreview.error || 'कृपया वैध JSON पेस्ट गर्नुहोस्।',
       });
       return;
     }
+
+    if (parsedJsonPreview.isPdfSummaryImport && parsedJsonPreview.pdfSummaryItems.length > 0) {
+      setSavingRows(true);
+      setSaveMessage(null);
+      try {
+        const savedAll: StoredPdfSummaryRecord[] = [];
+        for (const rawItem of parsedJsonPreview.pdfSummaryItems) {
+          const itemPath =
+            String(rawItem?.pdfPath || rawItem?.pdf_path || '').trim() ||
+            target.pdfPath ||
+            docRows[0]?.pdf_path ||
+            '';
+          if (!itemPath) {
+            throw new Error('PDF सारांश सेभ गर्न लक्षित PDF पथ उपलब्ध हुनुपर्छ।');
+          }
+          const docInfo =
+            documents.find(d => d.path === itemPath) ||
+            documents.find(d => canonicalPdfKey(d.filename) === targetCanonicalKey) || {
+              path: itemPath,
+              folderId: String(rawItem?.folderId || target.folderId || '').trim(),
+              folderName: String(rawItem?.folderName || target.folderName || '').trim(),
+              subfolderId: '',
+              subfolderName: target.subfolderName || '',
+              filename: String(rawItem?.pdfName || target.pdfName || itemPath.split('/').pop() || ''),
+              size: Number(rawItem?.fileSizeBytes || 0),
+              category: 'कानूनी संगालो',
+              totalSections: 0,
+              totalSchedules: 0,
+              totalRows: 0,
+            };
+          const cleanSummary = sanitizePdfSummaryResult(
+            {
+              documentTitle:
+                rawItem?.documentTitle ||
+                rawItem?.title ||
+                docInfo.filename.replace(/\.pdf$/i, ''),
+              overview: rawItem?.overview || rawItem?.summary || '',
+              analyzedRange: rawItem?.analyzedRange || 'पूरा कागजात',
+              totalPages: Number(rawItem?.totalPages || 0),
+              keyPoints: Array.isArray(rawItem?.keyPoints)
+                ? rawItem.keyPoints
+                : Array.isArray(rawItem?.key_points)
+                ? rawItem.key_points
+                : [],
+              importantSections: Array.isArray(rawItem?.importantSections)
+                ? rawItem.importantSections
+                : Array.isArray(rawItem?.important_sections)
+                ? rawItem.important_sections
+                : [],
+              complianceAndDeadlines: Array.isArray(rawItem?.complianceAndDeadlines)
+                ? rawItem.complianceAndDeadlines
+                : Array.isArray(rawItem?.compliance_and_deadlines)
+                ? rawItem.compliance_and_deadlines
+                : [],
+              schedulesOverview: Array.isArray(rawItem?.schedulesOverview)
+                ? rawItem.schedulesOverview
+                : Array.isArray(rawItem?.schedules_overview)
+                ? rawItem.schedules_overview
+                : [],
+              inputMethod: 'text-extracted',
+            } as PdfSummaryResult,
+            'ne'
+          );
+          const docId =
+            String(rawItem?.docId || '').trim() ||
+            buildPdfSummaryDocId(itemPath, 'executive', 'ne');
+          const savedList = await savePdfSummaryAcrossFoldersToTurso({
+            docId,
+            docInfo,
+            pdfPath: itemPath,
+            mode: 'executive',
+            language: 'ne',
+            summary: { ...cleanSummary, modelUsed: 'external-ai' },
+            allDocuments: documents,
+          });
+          savedAll.push(...savedList);
+        }
+        onPdfSaved?.(savedAll);
+        setSaveMessage({
+          type: 'ok',
+          text: `सफलतापूर्वक ${toDevaDigits(savedAll.length || 1)} पूर्ण PDF सारांश Turso मा सेभ गरियो ✅`,
+        });
+      } catch (err: any) {
+        setSaveMessage({ type: 'err', text: err?.message || 'PDF सारांश सेभ गर्न सकिएन।' });
+      } finally {
+        setSavingRows(false);
+      }
+      return;
+    }
+
     const isSummaryOnlySave = parsedJsonPreview.isSummaryOnlyObject && docRows.length > 0;
     const resolvedPdfPath = target.pdfPath || docRows[0]?.pdf_path || '';
     const resolvedFolderId = target.folderId || docRows[0]?.folder_id || '';
@@ -1026,6 +1215,20 @@ ${sourceLine}
                 </label>
               )}
 
+              {preset === 'summary_ne' && (
+                <label className="inline-flex items-center gap-2 text-xs font-semibold text-emerald-900 bg-emerald-50/70 border border-emerald-200 rounded-lg px-3 py-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={includePdfSummaryJsonFormat}
+                    onChange={e => setIncludePdfSummaryJsonFormat(e.target.checked)}
+                    className="rounded border-emerald-300 text-emerald-600 focus:ring-emerald-500"
+                  />
+                  <span>
+                    बाह्य AI बाट सिधै पोर्टल/Turso मा Import गर्न मिल्ने JSON ढाँचा (pdfSummaries) मा सारांश निकाल्ने
+                  </span>
+                </label>
+              )}
+
               {/* Chunking & PDF Page Slice Controls for Large PDFs */}
               {(preset === 'subclause_summary' || preset === 'ten_col') && activePoolRows.length > 25 && (
                 <div className="rounded-xl border border-indigo-200 bg-indigo-50/60 p-3 space-y-2">
@@ -1382,21 +1585,31 @@ ${sourceLine}
                         }`}
                       />
                       <span>
-                        {parsedJsonPreview.recoveredFromTruncation ? 'अधुरो JSON बाट सुरक्षित निकालियो! ' : 'मान्य JSON! '}
-                        कुल{' '}
-                        <strong>{toDevaDigits(parsedJsonPreview.rows.length)}</strong> पूरा दफा/अनुसूची पङ्क्ति पहिचान गरियो
-                        {parsedJsonPreview.summaryCount > 0
-                          ? ` (${toDevaDigits(parsedJsonPreview.summaryCount)} दफा सारांश`
-                          : ''}
-                        {parsedJsonPreview.updafaCount > 0
-                          ? `${parsedJsonPreview.summaryCount > 0 ? ', ' : ' ('}${toDevaDigits(parsedJsonPreview.updafaCount)} उपदफा सारांश`
-                          : ''}
-                        {(parsedJsonPreview.summaryCount > 0 || parsedJsonPreview.updafaCount > 0) ? ' सहित)' : ''}
-                        {parsedJsonPreview.recoveredFromTruncation && parsedJsonPreview.cutoffSectionHint
-                          ? ` — ${parsedJsonPreview.cutoffSectionHint} नजिक काटिएको हुनाले अधुरो भाग मात्र छाडियो।`
-                          : parsedJsonPreview.isSummaryOnlyObject
-                          ? ' — Turso मा सारांश मात्र अपडेट हुनेछ।'
-                          : '।'}
+                        {parsedJsonPreview.isPdfSummaryImport ? (
+                          <>
+                            मान्य PDF सारांश JSON! कुल{' '}
+                            <strong>{toDevaDigits(parsedJsonPreview.pdfSummaryItems.length)}</strong> पूर्ण PDF सारांश
+                            पहिचान गरियो — सिधै पोर्टल र Turso मा सेभ हुनेछ।
+                          </>
+                        ) : (
+                          <>
+                            {parsedJsonPreview.recoveredFromTruncation ? 'अधुरो JSON बाट सुरक्षित निकालियो! ' : 'मान्य JSON! '}
+                            कुल{' '}
+                            <strong>{toDevaDigits(parsedJsonPreview.rows.length)}</strong> पूरा दफा/अनुसूची पङ्क्ति पहिचान गरियो
+                            {parsedJsonPreview.summaryCount > 0
+                              ? ` (${toDevaDigits(parsedJsonPreview.summaryCount)} दफा सारांश`
+                              : ''}
+                            {parsedJsonPreview.updafaCount > 0
+                              ? `${parsedJsonPreview.summaryCount > 0 ? ', ' : ' ('}${toDevaDigits(parsedJsonPreview.updafaCount)} उपदफा सारांश`
+                              : ''}
+                            {(parsedJsonPreview.summaryCount > 0 || parsedJsonPreview.updafaCount > 0) ? ' सहित)' : ''}
+                            {parsedJsonPreview.recoveredFromTruncation && parsedJsonPreview.cutoffSectionHint
+                              ? ` — ${parsedJsonPreview.cutoffSectionHint} नजिक काटिएको हुनाले अधुरो भाग मात्र छाडियो।`
+                              : parsedJsonPreview.isSummaryOnlyObject
+                              ? ' — Turso मा सारांश मात्र अपडेट हुनेछ।'
+                              : '।'}
+                          </>
+                        )}
                       </span>
                     </>
                   ) : (
@@ -1431,7 +1644,9 @@ ${sourceLine}
                   disabled={
                     savingRows ||
                     !parsedJsonPreview.valid ||
-                    (!target.pdfPath && !(parsedJsonPreview.isSummaryOnlyObject && docRows.length > 0))
+                    (!parsedJsonPreview.isPdfSummaryImport &&
+                      !target.pdfPath &&
+                      !(parsedJsonPreview.isSummaryOnlyObject && docRows.length > 0))
                   }
                   onClick={() => void handleSaveImportedRows()}
                   className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-300 text-white font-bold text-xs cursor-pointer"
@@ -1444,6 +1659,8 @@ ${sourceLine}
                   <span>
                     {savingRows
                       ? 'सेभ हुँदैछ...'
+                      : parsedJsonPreview.isPdfSummaryImport
+                      ? 'PDF सारांश Turso मा सेभ गर्नुहोस्'
                       : parsedJsonPreview.isSummaryOnlyObject
                       ? 'उपदफा/दफा सारांश Turso मा सेभ गर्नुहोस्'
                       : 'पोर्टल तालिकामा सेभ गर्नुहोस्'}

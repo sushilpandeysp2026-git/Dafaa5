@@ -258,7 +258,7 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({
         </div>
 
         {/* Low-RAM Streaming PDF Canvas Viewer */}
-        <div className="flex-1 min-h-0 bg-slate-950 relative">
+        <div className="flex-1 min-h-0 flex flex-col bg-slate-950 relative">
           <PdfCanvasViewer
             pdfPath={activePdfPath}
             page={currentPage}

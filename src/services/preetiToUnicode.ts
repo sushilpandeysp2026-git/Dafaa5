@@ -41,7 +41,7 @@ export function isLikelyPreetiText(text: string): boolean {
   return hits >= 3;
 }
 
-function convertPreetiSegment(input: string): string {
+export function convertPreetiSegment(input: string): string {
   if (!input) return '';
 
   // Multi-character Preeti ligatures (longest match first)
@@ -57,6 +57,7 @@ function convertPreetiSegment(input: string): string {
     .replace(/c\+/g, 'अं')
     .replace(/Em/g, 'झ')
     .replace(/em/g, 'झ')
+    .replace(/qm/g, 'क्र')
     .replace(/km/g, 'फ')
     .replace(/Km/g, 'फ्')
     .replace(/Qm/g, 'क्त')
@@ -201,11 +202,17 @@ function convertPreetiSegment(input: string): string {
     '|': '्र',
     '}': 'ै',
     '~': 'ञ्',
+    'ˆ': 'फ्',
+    '„': 'ध्रु',
+    '…': '‘',
+    '‰': 'झ्',
+    '‹': 'ङ्घ',
+    '£': 'घ्',
     '¥': 'र्‍',
     '°': 'ङ्',
     '±': '+',
     µ: '—',
-    '¶': '्',
+    '¶': 'ट्ट',
     '¸': 'ऽ',
     '¹': 'ङ्घ',
     'º': 'द्व',
@@ -275,11 +282,11 @@ function convertPreetiSegment(input: string): string {
     'ý': 'र्',
     'þ': '्र',
     'ÿ': 'र्‍',
-    '§': 'ट',
+    '§': 'ट्ट',
     '¨': 'ठ',
     '©': 'ड',
     'ª': 'ङ',
-    '«': '(',
+    '«': '्र',
     '¬': ')',
     '®': '?',
     '¯': '>',
@@ -293,7 +300,7 @@ function convertPreetiSegment(input: string): string {
     '˜': 'ञ',
     '™': 'ः',
     'š': 'ख्र',
-    '›': '?',
+    '›': 'द्र',
     'œ': 'ष',
     'ž': '्र',
     'Ÿ': '्र',

@@ -10,7 +10,7 @@ export interface VerifiedSummaryRepairsBundle {
   dafaSummaries: StoredDafaSummaryRecord[];
 }
 
-const ALL_ROWS_IDB_KEY = 'legal_all_rows_v2';
+const ALL_ROWS_IDB_KEY = 'legal_all_rows_v4';
 let allRowsPromise: Promise<LegalRow[]> | null = null;
 let verifiedRepairsPromise: Promise<VerifiedSummaryRepairsBundle> | null = null;
 

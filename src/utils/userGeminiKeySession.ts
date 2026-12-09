@@ -3,6 +3,8 @@ import { onAuthStateChanged, signInWithPopup, signInWithRedirect, type User } fr
 import { auth, googleProvider } from '../firebase';
 import { safeFetchJson } from './safeFetchJson';
 
+export const AUTH_ERROR_EVENT = 'nepal_legal_auth_error_v1';
+
 export interface UnifiedSignInOptions {
   onError?: (message: string) => void;
   projectId?: string;
@@ -10,9 +12,49 @@ export interface UnifiedSignInOptions {
 
 let activeSignInPromise: Promise<User | null> | null = null;
 
+function isInsideIframe(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.self !== window.top;
+  } catch {
+    return true;
+  }
+}
+
+function reportSignInError(message: string, options?: UnifiedSignInOptions): void {
+  if (options?.onError) {
+    options.onError(message);
+    return;
+  }
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(AUTH_ERROR_EVENT, { detail: message }));
+  }
+}
+
+function formatSignInErrorMessage(
+  err: any,
+  host: string,
+  projectHint: string
+): string {
+  const code = String(err?.code || '');
+  if (code === 'auth/unauthorized-domain') {
+    return `यो डोमेन (${host}) Firebase Authentication को Authorized Domains मा थपिएको छैन। Firebase Console${projectHint} → Authentication → Settings → Authorized domains मा "${host}" थप्नुहोस्।`;
+  }
+  if (code === 'auth/network-request-failed') {
+    return 'नेटवर्क ढिलो वा अवरुद्ध भएकोले Google Sign-In पूरा हुन सकेन (auth/network-request-failed)। कृपया इन्टरनेट जडान वा तेस्रो-पक्ष कुकी/पपअप सेटिङ जाँच गरी पुनः प्रयास गर्नुहोस्।';
+  }
+  if (code === 'auth/popup-blocked') {
+    return 'ब्राउजरले Google Sign-In पपअप ब्लक गरेको छ: कृपया पपअप अनुमति (Allow Pop-ups) दिएर पुन: बटन थिच्नुहोस्।';
+  }
+  if (code === 'auth/operation-not-supported-in-this-environment') {
+    return 'यो ब्राउजर वा Iframe वातावरणमा Google Sign-In पपअप अवरुद्ध भयो। कृपया मुख्य ट्याबमा खोलेर वा पपअप अनुमति दिएर प्रयास गर्नुहोस्।';
+  }
+  return `Google Sign-In असफल भयो${code ? ` (${code})` : ''}: ${err?.message || 'अज्ञात त्रुटि'}`;
+}
+
 /**
  * Single unified Google Sign-In entry point shared across Navbar, App, and all AI features.
- * Deduplicates concurrent clicks and automatically populates session + Gemini key status.
+ * Deduplicates concurrent clicks, retries once on transient iframe ping timeout, and never leaks unhandled rejections.
  */
 export async function signInWithGoogleUnified(
   options?: UnifiedSignInOptions
@@ -24,47 +66,64 @@ export async function signInWithGoogleUnified(
   const run = async (): Promise<User | null> => {
     const host = typeof window !== 'undefined' ? window.location.hostname : '';
     const projectHint = options?.projectId ? ` (${options.projectId})` : '';
-    try {
+
+    const attemptPopup = async () => {
       const cred = await signInWithPopup(auth, googleProvider);
       if (cred.user) {
         await refreshAccountGeminiKeyStatus(cred.user, true);
       }
       return cred.user || null;
+    };
+
+    try {
+      return await attemptPopup();
     } catch (err: any) {
-      const code = String(err?.code || '');
+      let currentErr = err;
+      let code = String(currentErr?.code || '');
+
       if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
         return null;
       }
-      if (code === 'auth/popup-blocked' || code === 'auth/operation-not-supported-in-this-environment') {
+
+      // Firebase Auth's gapi iframe ping uses a 5s timeout on web/mobile; retry once if online
+      if (
+        code === 'auth/network-request-failed' &&
+        (typeof navigator === 'undefined' || navigator.onLine !== false)
+      ) {
+        try {
+          return await attemptPopup();
+        } catch (retryErr: any) {
+          currentErr = retryErr;
+          code = String(retryErr?.code || '');
+          if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+            return null;
+          }
+          if (code === 'auth/popup-blocked') {
+            reportSignInError(
+              'नेटवर्क ढिलो भएकोले पपअप रोकियो — कृपया पुन: "Google Sign-In" बटन थिच्नुहोस्।',
+              options
+            );
+            return null;
+          }
+        }
+      }
+
+      if (
+        (code === 'auth/popup-blocked' ||
+          code === 'auth/operation-not-supported-in-this-environment') &&
+        !isInsideIframe()
+      ) {
         try {
           await signInWithRedirect(auth, googleProvider);
           return null;
         } catch (redirErr: any) {
-          const rCode = String(redirErr?.code || code);
-          const msg =
-            rCode === 'auth/unauthorized-domain'
-              ? `यो डोमेन (${host}) Firebase Authentication को Authorized Domains मा थपिएको छैन। Firebase Console${projectHint} → Authentication → Settings → Authorized domains मा "${host}" थप्नुहोस्।`
-              : `ब्राउजरले Google Sign-In पपअप ब्लक गरेको छ र Redirect पनि हुन सकेन (${rCode}): कृपया साइट सेटिङमा Pop-ups Allow गर्नुहोस्।`;
-          if (options?.onError) {
-            options.onError(msg);
-            return null;
-          }
-          throw redirErr;
-        }
-      }
-      if (code === 'auth/unauthorized-domain') {
-        const msg = `यो डोमेन (${host}) Firebase Authentication को Authorized Domains मा थपिएको छैन। Firebase Console${projectHint} → Authentication → Settings → Authorized domains मा "${host}" थप्नुहोस्।`;
-        if (options?.onError) {
-          options.onError(msg);
+          reportSignInError(formatSignInErrorMessage(redirErr, host, projectHint), options);
           return null;
         }
-      } else if (options?.onError) {
-        options.onError(
-          `Google Sign-In असफल भयो${code ? ` (${code})` : ''}: ${err?.message || 'अज्ञात त्रुटि'}`
-        );
-        return null;
       }
-      throw err;
+
+      reportSignInError(formatSignInErrorMessage(currentErr, host, projectHint), options);
+      return null;
     }
   };
 

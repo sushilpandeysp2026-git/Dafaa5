@@ -8,6 +8,8 @@ import type {
   PdfSummaryMode,
   PdfSummaryResult,
   PdfUpdafaInventoryRecord,
+  SabdakoshDataset,
+  SabdakoshEntry,
   StoredDafaSummaryRecord,
   StoredPdfSummaryRecord,
 } from '../types';
@@ -22,6 +24,7 @@ import {
   buildDafaSummaryDocId,
   buildPdfSummaryDocId,
 } from '../utils/summaryDocIds';
+import { hydrateSabdakoshEntries } from '../utils/sabdakoshSearch';
 
 export interface ClientAuthRoleState {
   uid: string;
@@ -63,6 +66,7 @@ const IDB_PDF_CACHE_KEY = 'turso_pdf_summaries_v1';
 const IDB_DAFA_CACHE_KEY = 'turso_dafa_summaries_v1';
 const IDB_META_CACHE_KEY = 'turso_pdf_metadata_v1';
 const IDB_UPDAFA_INV_CACHE_KEY = 'turso_updafa_inventory_v1';
+const IDB_SABDAKOSH_CACHE_KEY = 'turso_sabdakosh_v1';
 const IDB_SNAPSHOT_META_KEY = 'turso_repo_snapshot_meta_v1';
 
 interface RepoSnapshotMeta {
@@ -1757,3 +1761,279 @@ export async function triggerDailyBackupViaServer(): Promise<{
     },
   };
 }
+
+// ---------------------------------------------------------------------------
+// Sabdakosh Dictionary Client Store (Turso + GitHub Sync + IDB Cache)
+// ---------------------------------------------------------------------------
+
+const SABDAKOSH_STATIC_SIG_KEY = 'sabdakosh_static_sig_v2';
+
+function mergeSabdakoshWithTursoDelta(
+  baseEntries: SabdakoshEntry[],
+  tursoEntries: SabdakoshEntry[]
+): SabdakoshEntry[] {
+  if (!tursoEntries || tursoEntries.length === 0) return baseEntries;
+  const byId = new Map<string, SabdakoshEntry>();
+  for (const b of baseEntries) {
+    if (b?.id) byId.set(b.id, b);
+  }
+  for (const t of tursoEntries) {
+    if (t?.id) byId.set(t.id, t);
+  }
+  return hydrateSabdakoshEntries(Array.from(byId.values()));
+}
+
+async function fetchStaticSabdakoshSnapshot(): Promise<SabdakoshEntry[] | null> {
+  if (typeof window === 'undefined') return null;
+  try {
+    const staticRes = await fetch('/data/sabdakosh.json', {
+      headers: { Accept: 'application/json' },
+    });
+    if (!staticRes.ok) return null;
+    const ct = staticRes.headers.get('content-type') || '';
+    if (!ct.includes('application/json') && !ct.includes('text/plain')) return null;
+    const json = (await staticRes.json()) as SabdakoshDataset;
+    if (Array.isArray(json?.entries) && json.entries.length > 0) {
+      const hydrated = hydrateSabdakoshEntries(json.entries);
+      const sig = `${json.totalEntries || hydrated.length}:${json.updatedAt || ''}`;
+      try {
+        localStorage.setItem(SABDAKOSH_STATIC_SIG_KEY, sig);
+      } catch {
+        // ignore storage quota
+      }
+      await idbSet<CachedCollectionPayload<SabdakoshEntry>>(IDB_SABDAKOSH_CACHE_KEY, {
+        records: hydrated,
+        fetchedAt: Date.now(),
+      }).catch(() => null);
+      return hydrated;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchSabdakoshFromTursoOrStatic(options?: {
+  forceRefresh?: boolean;
+  onBackgroundUpdate?: (entries: SabdakoshEntry[]) => void;
+}): Promise<{
+  entries: SabdakoshEntry[];
+  source: 'turso' | 'github';
+  totalEntries: number;
+  sourcePdfName?: string;
+  sourcePdfPath?: string;
+}> {
+  const cachedIdb = await idbGet<CachedCollectionPayload<SabdakoshEntry>>(
+    IDB_SABDAKOSH_CACHE_KEY
+  ).catch(() => null);
+
+  let prevSig = '';
+  try {
+    prevSig = localStorage.getItem(SABDAKOSH_STATIC_SIG_KEY) || '';
+  } catch {
+    prevSig = '';
+  }
+
+  if (
+    !options?.forceRefresh &&
+    prevSig &&
+    cachedIdb?.records &&
+    cachedIdb.records.length >= 60000
+  ) {
+    const hydratedCached = hydrateSabdakoshEntries(cachedIdb.records);
+    const isFresh = Date.now() - cachedIdb.fetchedAt < DELTA_CHECK_MIN_INTERVAL_MS * 10;
+    void (async () => {
+      let currentBase = hydratedCached;
+      if (!isFresh) {
+        const staticEntries = await fetchStaticSabdakoshSnapshot();
+        if (staticEntries && staticEntries.length > 0) {
+          currentBase = staticEntries;
+          if (staticEntries.length !== hydratedCached.length) {
+            options?.onBackgroundUpdate?.(staticEntries);
+          }
+        }
+        const { ok, data } = await safeFetchJson('/api/sabdakosh?tursoOnly=1');
+        if (ok && data?.success && Array.isArray(data.entries) && data.entries.length > 0) {
+          const merged = mergeSabdakoshWithTursoDelta(currentBase, data.entries);
+          await idbSet<CachedCollectionPayload<SabdakoshEntry>>(IDB_SABDAKOSH_CACHE_KEY, {
+            records: merged,
+            fetchedAt: Date.now(),
+          }).catch(() => null);
+          options?.onBackgroundUpdate?.(merged);
+        }
+      }
+    })();
+    return {
+      entries: hydratedCached,
+      source: 'github',
+      totalEntries: hydratedCached.length,
+    };
+  }
+
+  // 1. First fast paint / full static snapshot from /data/sabdakosh.json
+  const staticData = await fetchStaticSabdakoshSnapshot();
+
+  // 2. Fetch Turso delta (when static exists) or full fallback if static failed
+  try {
+    const endpoint = staticData && staticData.length > 0 ? '/api/sabdakosh?tursoOnly=1' : '/api/sabdakosh';
+    const { ok, data } = await safeFetchJson(endpoint);
+    if (ok && data?.success && Array.isArray(data.entries)) {
+      const finalEntries =
+        staticData && staticData.length > 0
+          ? mergeSabdakoshWithTursoDelta(staticData, data.entries)
+          : hydrateSabdakoshEntries(data.entries);
+      if (finalEntries.length > 0) {
+        await idbSet<CachedCollectionPayload<SabdakoshEntry>>(IDB_SABDAKOSH_CACHE_KEY, {
+          records: finalEntries,
+          fetchedAt: Date.now(),
+        }).catch(() => null);
+        return {
+          entries: finalEntries,
+          source: data.source || 'turso',
+          totalEntries: finalEntries.length,
+          sourcePdfName: data.sourcePdfName,
+          sourcePdfPath: data.sourcePdfPath,
+        };
+      }
+    }
+  } catch {
+    // Fall back to static
+  }
+
+  return {
+    entries: staticData || [],
+    source: 'github',
+    totalEntries: (staticData || []).length,
+  };
+}
+
+export async function saveSabdakoshEntriesViaServer(payload: {
+  entries: Partial<SabdakoshEntry>[];
+  sourcePdfName?: string;
+  sourcePdfPath?: string;
+  commitMessage?: string;
+}): Promise<{
+  savedCount: number;
+  totalEntries: number;
+  githubSynced: boolean;
+}> {
+  const user = auth.currentUser;
+  if (!user) {
+    throw new Error('प्रमाणीकरण आवश्यक छ। कृपया पहिले Google Sign-In गर्नुहोस्।');
+  }
+  const idToken = await user.getIdToken();
+  const { ok, data } = await safeFetchJson('/api/sabdakosh', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!ok || !data?.success) {
+    throw new Error(data?.error || 'शब्दकोश सेभ गर्न सकिएन।');
+  }
+
+  // Refresh local IDB cache
+  void fetchSabdakoshFromTursoOrStatic({ forceRefresh: true });
+
+  return {
+    savedCount: Number(data.savedCount || 0),
+    totalEntries: Number(data.totalEntries || 0),
+    githubSynced: Boolean(data.githubSync?.synced),
+  };
+}
+
+export async function deleteSabdakoshEntryViaServer(id: string): Promise<{
+  deleted: boolean;
+  totalEntries: number;
+  githubSynced: boolean;
+}> {
+  const user = auth.currentUser;
+  if (!user) {
+    throw new Error('प्रमाणीकरण आवश्यक छ। कृपया पहिले Google Sign-In गर्नुहोस्।');
+  }
+  const idToken = await user.getIdToken();
+  const { ok, data } = await safeFetchJson('/api/sabdakosh', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify({ action: 'delete', id }),
+  });
+  if (!ok || !data?.success) {
+    throw new Error(data?.error || 'शब्दकोश मेटाउन सकिएन।');
+  }
+
+  void fetchSabdakoshFromTursoOrStatic({ forceRefresh: true });
+
+  return {
+    deleted: Boolean(data.deleted),
+    totalEntries: Number(data.totalEntries || 0),
+    githubSynced: Boolean(data.githubSync?.synced),
+  };
+}
+
+export async function syncSabdakoshGitHubViaServer(): Promise<{
+  synced: boolean;
+  totalEntries: number;
+  message?: string;
+}> {
+  const user = auth.currentUser;
+  if (!user) {
+    throw new Error('प्रमाणीकरण आवश्यक छ। कृपया पहिले Google Sign-In गर्नुहोस्।');
+  }
+  const idToken = await user.getIdToken();
+  const { ok, data } = await safeFetchJson('/api/sabdakosh', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify({ action: 'sync-github' }),
+  });
+  if (!ok || !data?.success) {
+    throw new Error(data?.error || 'GitHub सिंक गर्न सकिएन।');
+  }
+  return {
+    synced: Boolean(data.githubSync?.synced),
+    totalEntries: Number(data.totalEntries || 0),
+    message: data.githubSync?.error || 'GitHub सिंक सफल भयो।',
+  };
+}
+
+export async function extractSabdakoshPdfPagesViaServer(params: {
+  pdfPath?: string;
+  startPage?: number;
+  endPage?: number;
+  maxPages?: number;
+  outputFormat?: 'text' | 'json';
+}): Promise<{
+  totalPages: number;
+  extractedPages: Array<{ pageNumber: number; text: string }>;
+  promptTemplate: string;
+}> {
+  const user = auth.currentUser;
+  if (!user) {
+    throw new Error('प्रमाणीकरण आवश्यक छ। कृपया पहिले Google Sign-In गर्नुहोस्।');
+  }
+  const idToken = await user.getIdToken();
+  const { ok, data } = await safeFetchJson('/api/sabdakosh', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify({ action: 'extract-pages', ...params }),
+  });
+  if (!ok || !data?.success) {
+    throw new Error(data?.error || 'PDF पृष्ठ निकाल्न सकिएन।');
+  }
+  return {
+    totalPages: Number(data.totalPages || 0),
+    extractedPages: Array.isArray(data.extractedPages) ? data.extractedPages : [],
+    promptTemplate: String(data.promptTemplate || ''),
+  };
+}
+

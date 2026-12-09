@@ -253,6 +253,68 @@ async function writeApprovedUploadsManifest(entries: ApprovedUploadDocumentEntry
   }
 }
 
+const DUAL_FOLDER_RESTORE_MIGRATION_KEY = 'migration_restore_bhumi_21st_f4_f11_v1';
+const DUAL_FOLDER_RESTORE_PATHS = new Set<string>([
+  'pdfs/४. नियमावली/भूमि सम्बन्धी (एक्काइसौ संसोधन) नियमहरु २०२१, २०८३-०२-११.pdf.pdf'.normalize('NFC'),
+  'pdfs/११. जोड्नु पर्ने कानुन/११.१. भुमि आयोग हाल/भूमि सम्बन्धी (एक्काइसौ संसोधन) नियमहरु २०२१, २०८३-०२-११.pdf.pdf'.normalize(
+    'NFC'
+  ),
+]);
+let dualFolderRestoreInMemoryDone = false;
+let dualFolderRestorePromise: Promise<void> | null = null;
+
+async function ensureRequiredDualFolderPdfsRestored(): Promise<void> {
+  if (dualFolderRestoreInMemoryDone || !isTursoConfigured()) return;
+  if (dualFolderRestorePromise) {
+    await dualFolderRestorePromise;
+    return;
+  }
+
+  dualFolderRestorePromise = (async () => {
+    try {
+      const marker = await getAppKvStateFromTurso<{ done?: boolean }>(
+        DUAL_FOLDER_RESTORE_MIGRATION_KEY
+      );
+      if (marker?.done) {
+        dualFolderRestoreInMemoryDone = true;
+        return;
+      }
+
+      const tursoItems = await getAppKvStateFromTurso<string[]>('removed_pdfs');
+      if (Array.isArray(tursoItems)) {
+        const cleaned = tursoItems
+          .map(x => String(x || '').trim())
+          .filter(p => p && !DUAL_FOLDER_RESTORE_PATHS.has(p.normalize('NFC')));
+        if (cleaned.length !== tursoItems.length) {
+          await setAppKvStateInTurso('removed_pdfs', Array.from(new Set(cleaned)));
+          try {
+            fs.mkdirSync(PUBLIC_PDFS_DIR, { recursive: true });
+            fs.writeFileSync(
+              REMOVED_MANIFEST_FILE,
+              JSON.stringify(Array.from(new Set(cleaned)), null, 2),
+              'utf8'
+            );
+          } catch {
+            // ignore read-only fs errors
+          }
+        }
+      }
+
+      await setAppKvStateInTurso(DUAL_FOLDER_RESTORE_MIGRATION_KEY, {
+        done: true,
+        restoredAt: new Date().toISOString(),
+      });
+      dualFolderRestoreInMemoryDone = true;
+    } catch {
+      // Allow retry on next call if Turso is temporarily unreachable
+    } finally {
+      dualFolderRestorePromise = null;
+    }
+  })();
+
+  await dualFolderRestorePromise;
+}
+
 function readRemovedPdfsListSync(): string[] {
   try {
     if (!fs.existsSync(REMOVED_MANIFEST_FILE)) return [];
@@ -265,6 +327,7 @@ function readRemovedPdfsListSync(): string[] {
 
 export async function readRemovedPdfsList(): Promise<string[]> {
   if (isTursoConfigured()) {
+    await ensureRequiredDualFolderPdfsRestored();
     const tursoItems = await getAppKvStateFromTurso<string[]>('removed_pdfs');
     if (Array.isArray(tursoItems)) {
       return tursoItems.map(x => String(x || '')).filter(Boolean);
