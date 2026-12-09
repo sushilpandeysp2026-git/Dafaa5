@@ -27,6 +27,9 @@ export interface UseAppBackNavigationOptions {
 
   activeModalRow: any | null;
   onCloseModalRow: () => void;
+
+  reportToolsOpen?: boolean;
+  onCloseReportTools?: () => void;
 }
 
 export function useAppBackNavigation({
@@ -48,6 +51,8 @@ export function useAppBackNavigation({
   onClosePdfViewer,
   activeModalRow,
   onCloseModalRow,
+  reportToolsOpen = false,
+  onCloseReportTools,
 }: UseAppBackNavigationOptions): {
   notifyUiClose: (layerName: string) => void;
 } {
@@ -75,6 +80,9 @@ export function useAppBackNavigation({
 
   const activeModalRowRef = useRef(activeModalRow);
   activeModalRowRef.current = activeModalRow;
+
+  const reportToolsOpenRef = useRef(reportToolsOpen);
+  reportToolsOpenRef.current = reportToolsOpen;
 
   const activeTabRef = useRef(activeTab);
   activeTabRef.current = activeTab;
@@ -149,6 +157,7 @@ export function useAppBackNavigation({
     pdfSummary: boolean;
     pdfViewer: boolean;
     modalRow: boolean;
+    reportTools: boolean;
   }>({
     chat: false,
     extAi: false,
@@ -158,6 +167,7 @@ export function useAppBackNavigation({
     pdfSummary: false,
     pdfViewer: false,
     modalRow: false,
+    reportTools: false,
   });
 
   useEffect(() => {
@@ -166,6 +176,7 @@ export function useAppBackNavigation({
 
     let openedLayer: string | null = null;
     if (chatOpen && !prev.chat) openedLayer = 'chat';
+    else if (reportToolsOpen && !prev.reportTools) openedLayer = 'report-tools';
     else if (externalAiModalOpen && !prev.extAi) openedLayer = 'ext-ai';
     else if (privacyOpen && !prev.privacy) openedLayer = 'privacy';
     else if (termsOpen && !prev.terms) openedLayer = 'terms';
@@ -194,9 +205,11 @@ export function useAppBackNavigation({
       pdfSummary: pdfSummaryOpen,
       pdfViewer: pdfViewerOpen,
       modalRow: rowOpen,
+      reportTools: reportToolsOpen,
     };
   }, [
     chatOpen,
+    reportToolsOpen,
     externalAiModalOpen,
     privacyOpen,
     termsOpen,
@@ -220,6 +233,11 @@ export function useAppBackNavigation({
       // Check what is currently open in reverse z-index priority (top-most layer closes first):
       if (chatOpenRef.current) {
         onCloseChat();
+        return;
+      }
+
+      if (reportToolsOpenRef.current && onCloseReportTools) {
+        onCloseReportTools();
         return;
       }
 
@@ -294,6 +312,7 @@ export function useAppBackNavigation({
     };
   }, [
     onCloseChat,
+    onCloseReportTools,
     onCloseExternalAiModal,
     onClosePrivacy,
     onCloseTerms,

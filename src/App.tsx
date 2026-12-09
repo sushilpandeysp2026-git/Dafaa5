@@ -63,6 +63,12 @@ const TermsOfUseModal = lazy(() =>
 const ExternalAiPromptModal = lazy(() =>
   import('./components/ExternalAiPromptModal').then(m => ({ default: m.ExternalAiPromptModal }))
 );
+const LegalReportAndAnalyzerModal = lazy(() =>
+  import('./components/LegalReportAndAnalyzerModal').then(m => ({
+    default: m.LegalReportAndAnalyzerModal,
+  }))
+);
+import type { LegalToolInitialSeed } from './components/LegalReportAndAnalyzerModal';
 
 const LazyViewFallback: React.FC = () => (
   <div className="bg-white rounded-xl border border-slate-200 p-8 text-center text-xs sm:text-sm text-slate-600 animate-pulse">
@@ -428,6 +434,8 @@ export default function App() {
   const [masterHubOpen, setMasterHubOpen] = useState<boolean>(false);
   const [privacyOpen, setPrivacyOpen] = useState<boolean>(false);
   const [termsOpen, setTermsOpen] = useState<boolean>(false);
+  const [reportToolsOpen, setReportToolsOpen] = useState<boolean>(false);
+  const [reportToolsSeed, setReportToolsSeed] = useState<LegalToolInitialSeed | null>(null);
   const [chatOpen, setChatOpen] = useState<boolean>(false);
   const [chatHasOpened, setChatHasOpened] = useState<boolean>(false);
   const [chatInitialTab, setChatInitialTab] = useState<'chat' | 'search'>('chat');
@@ -437,11 +445,18 @@ export default function App() {
     if (chatOpen) setChatHasOpened(true);
   }, [chatOpen]);
 
+  const handleOpenReportTools = useCallback((seed?: Omit<LegalToolInitialSeed, 'seq'>) => {
+    setReportToolsSeed(seed ? { ...seed, seq: Date.now() } : { tab: 'analyze', seq: Date.now() });
+    setReportToolsOpen(true);
+  }, []);
+
   const { notifyUiClose } = useAppBackNavigation({
     activeTab,
     onSwitchTab: switchTab,
     chatOpen,
     onCloseChat: () => setChatOpen(false),
+    reportToolsOpen,
+    onCloseReportTools: () => setReportToolsOpen(false),
     externalAiModalOpen,
     onCloseExternalAiModal: () => setExternalAiModalOpen(false),
     privacyOpen,
@@ -2006,6 +2021,7 @@ export default function App() {
         onExportCsv={() => handleExportCsvAll()}
         onExportJson={handleExportJsonAll}
         onOpenPdfSummary={() => handleOpenPdfSummary('pdfs/१. नेपालको संबिधान र मुलुकी ऐन/१.१. नेपालको संबिधान (२०७२-०६-०३).pdf')}
+        onOpenReportTools={() => handleOpenReportTools({ tab: 'analyze' })}
         onOpenLegalChat={() => {
           setChatInitialTab('chat');
           setChatOpen(true);
@@ -2108,6 +2124,7 @@ export default function App() {
           onOpenMdSync={handleOpenInMdSync}
           onOpenCompare={handleOpenCompare}
           onSummarizePdf={handleOpenPdfSummary}
+          onOpenReportTools={seed => handleOpenReportTools(seed)}
           externalVoiceQuery={voiceSearchTrigger}
           onSelectFolderById={fId => {
             const found = FOLDERS_CONFIG.find(f => f.folderId === fId);
@@ -2532,6 +2549,15 @@ export default function App() {
             allRows={allRows}
             cachedDafaMap={cachedDafaMap}
             onPageChange={setLivePdfPage}
+            onOpenReportForPdf={(pPath, pName, pg) => {
+              setPdfViewerOpen(false);
+              notifyUiClose('pdf-viewer');
+              handleOpenReportTools({
+                tab: 'report',
+                topic: `${pName} (पृष्ठ ${toDeva(pg)}) सम्बन्धी कानुनी विश्लेषण`,
+                factsOrNotes: `सन्दर्भ दस्तावेज: ${pName} (${pPath}), पृष्ठ ${toDeva(pg)}`,
+              });
+            }}
           />
         </Suspense>
       )}
@@ -2650,6 +2676,25 @@ export default function App() {
             onRowsSaved={handleExternalAiRowsSaved}
             onDafasSaved={handleDafasSaved}
             onPdfSaved={handlePdfsSaved}
+          />
+        </Suspense>
+      )}
+
+      {/* Legal Document Analyzer, Cross-Check & Structured Report Builder */}
+      {reportToolsOpen && (
+        <Suspense fallback={null}>
+          <LegalReportAndAnalyzerModal
+            isOpen={true}
+            onClose={() => {
+              setReportToolsOpen(false);
+              notifyUiClose('report-tools');
+            }}
+            allRows={allRows}
+            documents={documents}
+            cachedDafaMap={cachedDafaMap}
+            cachedPdfSummaries={cachedPdfSummaries}
+            onOpenPdf={handleOpenPdf}
+            initialSeed={reportToolsSeed}
           />
         </Suspense>
       )}

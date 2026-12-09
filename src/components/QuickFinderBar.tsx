@@ -19,6 +19,8 @@ import {
   Volume2,
   VolumeX,
   Book,
+  ClipboardList,
+  FileSearch,
 } from 'lucide-react';
 import type {
   DocumentSummary,
@@ -81,6 +83,7 @@ interface QuickFinderBarProps {
   onOpenCompare: (row: LegalRow) => void;
   onSummarizePdf?: (path: string, page?: string) => void;
   onSelectFolderById: (folderId: string) => void;
+  onOpenReportTools?: (seed?: { tab?: 'analyze' | 'report' | 'crosscheck'; topic?: string; factsOrNotes?: string }) => void;
   externalVoiceQuery?: { text: string; seq: number } | null;
 }
 
@@ -121,6 +124,7 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
   onOpenCompare,
   onSummarizePdf,
   onSelectFolderById,
+  onOpenReportTools,
   externalVoiceQuery,
 }) => {
   const {
@@ -545,6 +549,26 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
               {ex.label}
             </button>
           ))}
+          {onOpenReportTools && (
+            <>
+              <button
+                type="button"
+                onClick={() => onOpenReportTools({ tab: 'analyze' })}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 font-bold transition-colors cursor-pointer"
+              >
+                <FileSearch className="w-3 h-3" />
+                <span>फाइल/फोटो जाँच र दफा खोज</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onOpenReportTools({ tab: 'report' })}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 font-bold transition-colors cursor-pointer"
+              >
+                <ClipboardList className="w-3 h-3" />
+                <span>रिपोर्ट तयार</span>
+              </button>
+            </>
+          )}
         </div>
       )}
 
@@ -745,6 +769,22 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
                 <GitCompare className="w-3 h-3" />
                 <span>तुलना</span>
               </button>
+              {onOpenReportTools && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onOpenReportTools({
+                      tab: 'report',
+                      topic: submittedQuery || query,
+                      factsOrNotes: `${aiResult.confirmedPdfName || ''}${aiResult.pageLabel ? ` (${aiResult.pageLabel})` : ''}: ${aiResult.answerNepali}`,
+                    })
+                  }
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white text-[11px] font-semibold cursor-pointer"
+                >
+                  <ClipboardList className="w-3 h-3" />
+                  <span>रिपोर्ट बनाऊ</span>
+                </button>
+              )}
             </div>
           )}
         </div>

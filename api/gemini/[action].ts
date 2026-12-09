@@ -14,13 +14,17 @@ import {
   runSmartLegalSearchWithUserKey,
   validateUserGeminiKey,
 } from '../../src/services/geminiSmartSearchService.js';
+import {
+  analyzeUploadedDocumentForLaws,
+  generateStructuredLegalReport,
+} from '../../src/services/geminiReportAnalyzerService.js';
 import { getGeminiPoolStatus } from '../../src/services/geminiKeyPool.js';
 import {
   getUserSavedGeminiKeySecret,
   verifyFirebaseTokenAndResolveRole,
 } from '../../src/services/tursoGitHubStore.js';
 
-async function readJsonBodySafe(req: any, maxBytes = 10 * 1024 * 1024): Promise<Record<string, any>> {
+async function readJsonBodySafe(req: any, maxBytes = 18 * 1024 * 1024): Promise<Record<string, any>> {
   if (req?.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body)) {
     return req.body as Record<string, any>;
   }
@@ -183,7 +187,11 @@ export default async function handler(req: any, res: any) {
     }
 
     const isPublicSearchAction =
-      action === 'smart-search' || action === 'search-grounding' || action === 'chat';
+      action === 'smart-search' ||
+      action === 'search-grounding' ||
+      action === 'chat' ||
+      action === 'analyze-document' ||
+      action === 'generate-report';
     const creds = await resolveUserGeminiCredentials(req, body, isPublicSearchAction);
 
     if (action === 'transcribe') {
@@ -289,6 +297,38 @@ export default async function handler(req: any, res: any) {
         }
       );
       return res.status(200).json({ success: true, results });
+    }
+
+    if (action === 'analyze-document') {
+      const result = await analyzeUploadedDocumentForLaws({
+        fileName: String(body.fileName || 'document'),
+        mimeType: String(body.mimeType || 'text/plain'),
+        fileBase64: body.fileBase64 ? String(body.fileBase64) : undefined,
+        pastedText: body.pastedText ? String(body.pastedText) : undefined,
+        question: body.question ? String(body.question) : undefined,
+        candidates: Array.isArray(body.candidates) ? body.candidates : [],
+        userApiKey: creds.userApiKey,
+        preferredModel: creds.preferredModel,
+        preferredVertexai: creds.preferredVertexai,
+        allowServerKey: creds.allowServerKey,
+      });
+      return res.status(200).json({ success: true, result });
+    }
+
+    if (action === 'generate-report') {
+      const report = await generateStructuredLegalReport({
+        topic: String(body.topic || ''),
+        templateType: body.templateType,
+        factsOrNotes: body.factsOrNotes ? String(body.factsOrNotes) : undefined,
+        officeOrAuthority: body.officeOrAuthority ? String(body.officeOrAuthority) : undefined,
+        useGoogleSearch: Boolean(body.useGoogleSearch),
+        candidates: Array.isArray(body.candidates) ? body.candidates : [],
+        userApiKey: creds.userApiKey,
+        preferredModel: creds.preferredModel,
+        preferredVertexai: creds.preferredVertexai,
+        allowServerKey: creds.allowServerKey,
+      });
+      return res.status(200).json({ success: true, report });
     }
 
     if (action === 'folder11-research') {

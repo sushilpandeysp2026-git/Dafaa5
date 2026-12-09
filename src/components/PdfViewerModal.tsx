@@ -1,5 +1,17 @@
 import React from 'react';
-import { X, Download, FileText, ChevronLeft, ChevronRight, RotateCcw, ArrowLeft } from 'lucide-react';
+import {
+  X,
+  Download,
+  FileText,
+  ChevronLeft,
+  ChevronRight,
+  RotateCcw,
+  ArrowLeft,
+  Volume2,
+  Square,
+  Loader2,
+  ClipboardList,
+} from 'lucide-react';
 import { PdfCanvasViewer, type PdfHighlightMatchInfo } from './PdfCanvasViewer';
 import { HighlightedPdfSummaryBar } from './HighlightedPdfSummaryBar';
 import { FontSizeControls } from './FontSizeControls';
@@ -16,6 +28,10 @@ import {
 import { devaToNum, toDeva } from '../utils/markdownUtils';
 import { findApplicableOrdinances, findSectionAmendmentsForPdf } from '../utils/ordinanceMatcher';
 import { OrdinanceHoverBadge } from './OrdinanceHoverBadge';
+import { safeFetchJson } from '../utils/safeFetchJson';
+import { findHighlightedDafaSummary } from '../utils/highlightedDafaLookup';
+import { narrateNepaliDocumentaryText, stopNarrator } from '../utils/nepaliNarrator';
+import { VoiceSpeedLockControls } from './VoiceSpeedLockControls';
 
 interface PdfViewerModalProps {
   isOpen: boolean;
@@ -28,6 +44,7 @@ interface PdfViewerModalProps {
   allRows?: LegalRow[];
   cachedDafaMap?: Map<string, StoredDafaSummaryRecord>;
   onPageChange?: (physicalPage: number) => void;
+  onOpenReportForPdf?: (pdfPath: string, pdfName: string, page: number) => void;
 }
 
 export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({
@@ -41,6 +58,7 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({
   allRows = [],
   cachedDafaMap,
   onPageChange,
+  onOpenReportForPdf,
 }) => {
   const [overrideDoc, setOverrideDoc] = React.useState<{
     pdfPath: string;
@@ -142,6 +160,107 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({
     []
   );
 
+  const [readStatus, setReadStatus] = React.useState<'idle' | 'loading' | 'speaking'>('idle');
+  const [readNotice, setReadNotice] = React.useState<string>('');
+  const narrationCancelRef = React.useRef<boolean>(false);
+
+  const stopReadingPage = React.useCallback(() => {
+    narrationCancelRef.current = true;
+    stopNarrator();
+    setReadStatus('idle');
+  }, []);
+
+  // Stop speaking when page changes or modal closes
+  React.useEffect(() => {
+    stopReadingPage();
+    setReadNotice('');
+  }, [currentPage, activePdfPath, isOpen, stopReadingPage]);
+
+  const handleToggleReadCurrentPage = React.useCallback(async () => {
+    if (readStatus === 'loading' || readStatus === 'speaking') {
+      stopReadingPage();
+      return;
+    }
+
+    narrationCancelRef.current = false;
+    setReadNotice('');
+    setReadStatus('loading');
+
+    let spokenText = '';
+    try {
+      if (!activePdfPath.startsWith('blob:')) {
+        const { ok, data } = await safeFetchJson(
+          `/api/pdf-page-text?path=${encodeURIComponent(activePdfPath)}&page=${currentPage}&span=1`
+        );
+        if (ok && data?.success && typeof data.text === 'string' && data.text.trim().length > 20) {
+          spokenText = data.text.trim();
+        }
+      }
+    } catch {
+      // Fall through to cached summary fallback
+    }
+
+    if (narrationCancelRef.current) {
+      setReadStatus('idle');
+      return;
+    }
+
+    if (!spokenText) {
+      const matchedSum = findHighlightedDafaSummary({
+        pdfPath: activePdfPath,
+        physicalPage: currentPage,
+        highlightText: highlightMatch?.highlightText || activeHighlightText || '',
+        matchedLineText: highlightMatch?.matchedLineText,
+        requireExactPage: false,
+        allRows,
+        cachedDafaMap,
+      });
+
+      if (matchedSum) {
+        spokenText = [
+          `${activePdfName}, पृष्ठ ${toDeva(currentPage)}।`,
+          matchedSum.headerLabel,
+          matchedSum.summaryNepali,
+          matchedSum.updafaSummary,
+        ]
+          .filter(Boolean)
+          .join(' ');
+      }
+    }
+
+    if (!spokenText) {
+      setReadStatus('idle');
+      setReadNotice('यो स्क्यान PDF पृष्ठमा पढ्ने युनिकोड पाठ वा सारांश भेटिएन। "दफा सारांश" वा "कागजात विश्लेषण" प्रयोग गर्नुहोस्।');
+      return;
+    }
+
+    const intro = `${activePdfName}, पृष्ठ ${toDeva(currentPage)}। `;
+    await narrateNepaliDocumentaryText({
+      text: `${intro}${spokenText.slice(0, 2600)}`,
+      language: 'ne',
+      onStatus: st => {
+        if (!narrationCancelRef.current) setReadStatus(st);
+      },
+      onError: msg => {
+        if (!narrationCancelRef.current) {
+          setReadNotice(msg);
+          setReadStatus('idle');
+        }
+      },
+      isCancelled: () => narrationCancelRef.current,
+    });
+  }, [
+    readStatus,
+    stopReadingPage,
+    activePdfPath,
+    activePdfName,
+    currentPage,
+    highlightMatch,
+    activeHighlightText,
+    allRows,
+    cachedDafaMap,
+  ]);
+
   if (!isOpen || !activePdfPath) return null;
 
   const proxyUrl = `/api/pdf-proxy?path=${encodeURIComponent(activePdfPath)}`;
@@ -242,13 +361,59 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({
               </button>
             </div>
 
+            <button
+              type="button"
+              onClick={() => void handleToggleReadCurrentPage()}
+              className={`inline-flex items-center gap-1 px-2 sm:px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer shrink-0 ${
+                readStatus === 'speaking'
+                  ? 'bg-rose-600 hover:bg-rose-500 text-white border-rose-400'
+                  : readStatus === 'loading'
+                  ? 'bg-amber-600 text-white border-amber-400'
+                  : 'bg-emerald-600 hover:bg-emerald-500 text-white border-emerald-500'
+              }`}
+              title="यो PDF पृष्ठ डकुमेन्ट्री पुरुष आवाजमा पढेर सुन्नुहोस्"
+            >
+              {readStatus === 'loading' ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : readStatus === 'speaking' ? (
+                <Square className="w-3 h-3 fill-current" />
+              ) : (
+                <Volume2 className="w-3.5 h-3.5" />
+              )}
+              <span className="hidden xs:inline sm:inline">
+                {readStatus === 'loading'
+                  ? 'तयार हुँदै...'
+                  : readStatus === 'speaking'
+                  ? 'रोक्नुहोस्'
+                  : 'पृष्ठ सुनाऊ'}
+              </span>
+            </button>
+
+            {onOpenReportForPdf && (
+              <button
+                type="button"
+                onClick={() => {
+                  stopReadingPage();
+                  onOpenReportForPdf(activePdfPath, activePdfName, currentPage);
+                }}
+                className="hidden md:inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-bold border border-indigo-400/60 transition-colors cursor-pointer shrink-0"
+                title="यस ऐन/पृष्ठको आधारमा कानुनी रिपोर्ट तयार गर्नुहोस्"
+              >
+                <ClipboardList className="w-3.5 h-3.5" />
+                <span>रिपोर्ट</span>
+              </button>
+            )}
+
             <div className="hidden sm:flex items-center">
               <FontSizeControls variant="dark" />
             </div>
 
             <button
               type="button"
-              onClick={onClose}
+              onClick={() => {
+                stopReadingPage();
+                onClose();
+              }}
               className="p-1 sm:p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-700 transition-colors cursor-pointer"
               title="बन्द गर्नुहोस्"
             >
@@ -256,6 +421,22 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({
             </button>
           </div>
         </div>
+
+        {(readStatus !== 'idle' || readNotice) && (
+          <div className="px-3 py-1 bg-slate-900 border-b border-slate-700 flex flex-wrap items-center justify-between gap-2 text-[11px] shrink-0">
+            <div className="flex items-center gap-2 text-emerald-300 font-semibold truncate">
+              {readStatus !== 'idle' && (
+                <span>
+                  {readStatus === 'loading'
+                    ? 'पृष्ठ पाठ निकालिँदै र डकुमेन्ट्री आवाज तयार गरिँदैछ...'
+                    : `पृष्ठ ${toDeva(currentPage)} नेपाली पुरुष डकुमेन्ट्री आवाजमा पढिँदैछ...`}
+                </span>
+              )}
+              {readNotice && <span className="text-amber-300">{readNotice}</span>}
+            </div>
+            <VoiceSpeedLockControls variant="dark" compact />
+          </div>
+        )}
 
         {/* Low-RAM Streaming PDF Canvas Viewer */}
         <div className="flex-1 min-h-0 flex flex-col bg-slate-950 relative">

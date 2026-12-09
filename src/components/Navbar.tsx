@@ -18,6 +18,7 @@ import {
   Languages,
   ShieldCheck,
   RefreshCw,
+  ClipboardList,
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import { FontSizeControls } from './FontSizeControls';
@@ -34,6 +35,7 @@ interface NavbarProps {
   onExportCsv: () => void;
   onExportJson: () => void;
   onOpenPdfSummary?: () => void;
+  onOpenReportTools?: () => void;
   onOpenLegalChat?: () => void;
   onOpenMasterHub?: () => void;
   cachedCount?: number;
@@ -64,6 +66,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   onExportCsv,
   onExportJson,
   onOpenPdfSummary,
+  onOpenReportTools,
   onOpenLegalChat,
   onOpenMasterHub,
   cachedCount = 0,
@@ -307,6 +310,17 @@ export const Navbar: React.FC<NavbarProps> = ({
               >
                 <Sparkles className="w-3 h-3" />
                 <span>व्यक्तिगत सारांश</span>
+              </button>
+            )}
+
+            {onOpenReportTools && (
+              <button
+                onClick={onOpenReportTools}
+                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold rounded-md bg-indigo-600 hover:bg-indigo-500 text-white transition-colors cursor-pointer"
+                title="कागजात विश्लेषण, बहु-ऐन क्रस-चेक र कानुनी रिपोर्ट तयार गर्नुहोस्"
+              >
+                <ClipboardList className="w-3 h-3 text-amber-300" />
+                <span>विश्लेषण र रिपोर्ट</span>
               </button>
             )}
 
