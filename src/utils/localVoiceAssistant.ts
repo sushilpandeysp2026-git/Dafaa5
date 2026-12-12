@@ -2504,23 +2504,46 @@ export async function resolveLocalVoiceCommand(params: {
   const wantsSearchFilter = /(खोज|खोजिदेऊ|देखाऊ|search|find|filter)/i.test(lower);
   const wantsLocationOverview = /(कहाँ|कुन|कति|व्यवस्था|byabastha|kaha|kun)/i.test(transcript);
 
-  // If query is a multi-word semantic question without section numbers and keyword matching only
-  // caught a weak 1-keyword match (e.g. "सजाय" inside generic code instead of "रिसवत" for "घुस"),
-  // prefer the Hybrid Semantic AI Brain (MiniLM-L12-v2 + Fuse) when it finds a strong semantic match.
+  // If query is a multi-word semantic question without section numbers, check the Hybrid Semantic AI Brain
+  // (MiniLM-L12-v2 q4 + enriched summary coverage) when keyword matching is weak (<=1 keyword) or when
+  // conversational phrasing may map better to formal legal terminology (e.g. "घुस" -> "रिसवत").
   let preferHybridOverWeakKeyword = false;
   let precomputedHybrid: Awaited<ReturnType<typeof querySemanticBrainHybrid>> | null = null;
+  const wordCount = transcript.split(/\s+/).filter(Boolean).length;
   if (
     docGroups.length > 0 &&
     !hasSectionNumber &&
     !wantsOpenVerb &&
-    docGroups[0].bestMatchedKeywords <= 1 &&
-    transcript.split(/\s+/).filter(Boolean).length >= 2
+    wordCount >= 2 &&
+    (docGroups[0].bestMatchedKeywords <= 1 || wordCount >= 3)
   ) {
-    precomputedHybrid = await querySemanticBrainHybrid(transcript, kb.allRows, kb.cachedDafaMap, 4);
+    precomputedHybrid = await querySemanticBrainHybrid(
+      transcript,
+      kb.allRows,
+      kb.cachedDafaMap,
+      4,
+      kb.cachedPdfSummaries
+    );
     const topHybridScore = precomputedHybrid.topHits[0]?.score ?? 0;
+    const hybridTitle = `${precomputedHybrid.bestRow?.pdf_name || ''} ${precomputedHybrid.bestRow?.title_name || ''}`;
+    const doc0Title = `${docGroups[0].pdfName} ${docGroups[0].sections[0]?.row?.title_name || ''}`;
+    const hybridIsDifferentDoc =
+      Boolean(precomputedHybrid.bestRow) &&
+      canonicalDedupDocKey(
+        precomputedHybrid.bestRow!.pdf_name || precomputedHybrid.bestRow!.pdf_path
+      ) !== docGroups[0].canonKey;
+
     if (
       precomputedHybrid.bestRow &&
-      (precomputedHybrid.usedSemanticAi ? topHybridScore >= 0.52 : topHybridScore >= 0.65)
+      (docGroups[0].bestMatchedKeywords <= 1
+        ? precomputedHybrid.usedSemanticAi
+          ? topHybridScore >= 0.52
+          : topHybridScore >= 0.65
+        : hybridIsDifferentDoc &&
+          ((precomputedHybrid.usedSemanticAi && topHybridScore >= 0.68) ||
+            (topHybridScore >= 0.75 &&
+              /रिसवत|भ्रष्टाचार|जबर्जस्ती करणी|कर्तव्य ज्यान/.test(hybridTitle) &&
+              !/रिसवत|भ्रष्टाचार/.test(doc0Title))))
     ) {
       preferHybridOverWeakKeyword = true;
     }
@@ -2714,7 +2737,14 @@ export async function resolveLocalVoiceCommand(params: {
 
   // 7.5 Hybrid Semantic AI Brain (MiniLM-L12-v2 q4 cosine similarity + instant 0ms Fuse.js fallback)
   const hybridRes =
-    precomputedHybrid ?? (await querySemanticBrainHybrid(transcript, kb.allRows, kb.cachedDafaMap, 4));
+    precomputedHybrid ??
+    (await querySemanticBrainHybrid(
+      transcript,
+      kb.allRows,
+      kb.cachedDafaMap,
+      4,
+      kb.cachedPdfSummaries
+    ));
   if (hybridRes.bestRow) {
     const bestRow = hybridRes.bestRow;
     const isSchedule = isAnusuchiRow(bestRow);

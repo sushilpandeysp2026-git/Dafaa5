@@ -6,12 +6,13 @@ env.allowLocalModels = false;
 env.useBrowserCache = true;
 
 const MODEL_ID = 'Xenova/paraphrase-multilingual-MiniLM-L12-v2';
-const EMBED_IDB_NAME = 'nepal_legal_semantic_vectors_v1';
-const EMBED_IDB_STORE = 'vectors';
+const EMBED_IDB_NAME = 'nepal_legal_semantic_vectors_v2';
+const EMBED_IDB_STORE = 'vectors_by_hash';
 
 export interface WorkerLegalItem {
   id: string;
-  text: string;
+  searchText: string;
+  text?: string;
 }
 
 export type AiWorkerInMessage =
@@ -24,11 +25,17 @@ export type AiWorkerOutMessage =
   | { type: 'PRELOAD_ERROR'; error: string }
   | { type: 'INDEX_PROGRESS'; indexed: number; total: number }
   | { type: 'INDEX_COMPLETE'; datasetKey: string; count: number; fromCache: boolean }
-  | { type: 'SEARCH_RESULT'; requestId: string; matches: Array<{ id: string; score: number }> }
+  | {
+      type: 'SEARCH_RESULT';
+      requestId: string;
+      matches: Array<{ id: string; score: number }>;
+      elapsedMs: number;
+    }
   | { type: 'SEARCH_ERROR'; requestId: string; error: string };
 
 let extractorPromise: Promise<any> | null = null;
 let loadedExtractor: any = null;
+let runtimeWarmedUp = false;
 
 // Active in-memory vector matrix (L2-normalized embeddings packed contiguously for fast dot product)
 let activeDatasetKey = '';
@@ -40,24 +47,6 @@ let pendingSearchPriority = 0;
 
 function postOut(msg: AiWorkerOutMessage) {
   (self as unknown as Worker).postMessage(msg);
-}
-
-async function getOrCreateExtractor(): Promise<any> {
-  if (loadedExtractor) return loadedExtractor;
-  if (!extractorPromise) {
-    extractorPromise = pipeline('feature-extraction', MODEL_ID, {
-      dtype: 'q4',
-    })
-      .then(ext => {
-        loadedExtractor = ext;
-        return ext;
-      })
-      .catch(err => {
-        extractorPromise = null;
-        throw err;
-      });
-  }
-  return extractorPromise;
 }
 
 function normalizeVectorInPlace(vec: Float32Array): Float32Array {
@@ -72,7 +61,10 @@ function normalizeVectorInPlace(vec: Float32Array): Float32Array {
   return vec;
 }
 
-async function embedTexts(extractor: any, texts: string[]): Promise<{ dims: number; vectors: Float32Array[] }> {
+async function embedTexts(
+  extractor: any,
+  texts: string[]
+): Promise<{ dims: number; vectors: Float32Array[] }> {
   const out = await extractor(texts, { pooling: 'mean', normalize: true });
   const dimsArr: number[] = Array.isArray(out?.dims) ? out.dims : [];
   const data = out?.data as Float32Array | number[] | undefined;
@@ -92,6 +84,33 @@ async function embedTexts(extractor: any, texts: string[]): Promise<{ dims: numb
     vectors.push(slice);
   }
   return { dims: dim, vectors };
+}
+
+async function getOrCreateExtractor(): Promise<any> {
+  if (loadedExtractor) return loadedExtractor;
+  if (!extractorPromise) {
+    extractorPromise = pipeline('feature-extraction', MODEL_ID, {
+      dtype: 'q4',
+    })
+      .then(async ext => {
+        loadedExtractor = ext;
+        if (!runtimeWarmedUp) {
+          runtimeWarmedUp = true;
+          try {
+            // Pre-warm WASM SIMD execution graph once during preload so the first voice query runs in <50ms
+            await embedTexts(ext, ['नेपाल कानून']);
+          } catch {
+            // non-fatal warmup error
+          }
+        }
+        return ext;
+      })
+      .catch(err => {
+        extractorPromise = null;
+        throw err;
+      });
+  }
+  return extractorPromise;
 }
 
 function openVectorDb(): Promise<IDBDatabase | null> {
@@ -119,6 +138,7 @@ interface StoredVectorPayload {
   ids: string[];
   dim: number;
   buffer: ArrayBuffer;
+  savedAt: number;
 }
 
 async function loadVectorsFromIdb(datasetKey: string): Promise<StoredVectorPayload | null> {
@@ -128,7 +148,8 @@ async function loadVectorsFromIdb(datasetKey: string): Promise<StoredVectorPaylo
     try {
       const tx = db.transaction(EMBED_IDB_STORE, 'readonly');
       const store = tx.objectStore(EMBED_IDB_STORE);
-      const req = store.get('latest_dataset_vectors');
+      // Keyed directly by the dataset hash/version
+      const req = store.get(datasetKey);
       req.onsuccess = () => {
         const val = req.result as StoredVectorPayload | undefined;
         try {
@@ -136,7 +157,14 @@ async function loadVectorsFromIdb(datasetKey: string): Promise<StoredVectorPaylo
         } catch {
           // ignore
         }
-        if (val && val.datasetKey === datasetKey && val.dim > 0 && Array.isArray(val.ids) && val.buffer) {
+        if (
+          val &&
+          val.datasetKey === datasetKey &&
+          val.dim > 0 &&
+          Array.isArray(val.ids) &&
+          val.buffer &&
+          val.buffer.byteLength === val.ids.length * val.dim * Float32Array.BYTES_PER_ELEMENT
+        ) {
           resolve(val);
         } else {
           resolve(null);
@@ -163,7 +191,22 @@ async function saveVectorsToIdb(payload: StoredVectorPayload): Promise<void> {
     try {
       const tx = db.transaction(EMBED_IDB_STORE, 'readwrite');
       const store = tx.objectStore(EMBED_IDB_STORE);
-      store.put(payload, 'latest_dataset_vectors');
+
+      // Keep only the active dataset hash in IndexedDB so old versions do not bloat storage
+      const keysReq = store.getAllKeys();
+      keysReq.onsuccess = () => {
+        const existingKeys = Array.isArray(keysReq.result) ? keysReq.result : [];
+        for (const k of existingKeys) {
+          if (k !== payload.datasetKey) {
+            store.delete(k);
+          }
+        }
+        store.put(payload, payload.datasetKey);
+      };
+      keysReq.onerror = () => {
+        store.put(payload, payload.datasetKey);
+      };
+
       tx.oncomplete = () => {
         try {
           db.close();
@@ -195,7 +238,7 @@ async function handleIndexItems(datasetKey: string, items: WorkerLegalItem[]) {
 
   const myToken = ++currentIndexingToken;
 
-  // Fast check: restore cached normalized Float32 matrix from IndexedDB (~30ms)
+  // Instant restore from IndexedDB by dataset hash (~15-30ms, zero re-encoding of legal rows)
   const cached = await loadVectorsFromIdb(datasetKey);
   if (myToken !== currentIndexingToken) return;
   if (cached && cached.ids.length === items.length) {
@@ -219,16 +262,16 @@ async function handleIndexItems(datasetKey: string, items: WorkerLegalItem[]) {
   for (let start = 0; start < total; start += BATCH_SIZE) {
     if (myToken !== currentIndexingToken) return;
 
-    // Yield while a live semantic voice search is executing so user voice queries run immediately
+    // Yield immediately whenever a user voice query arrives
     while (pendingSearchPriority > 0) {
-      await new Promise(r => setTimeout(r, 25));
+      await new Promise(r => setTimeout(r, 20));
       if (myToken !== currentIndexingToken) return;
     }
 
     const batch = items.slice(start, start + BATCH_SIZE);
     const { dims, vectors } = await embedTexts(
       extractor,
-      batch.map(b => b.text)
+      batch.map(b => b.searchText || b.text || '')
     );
     if (myToken !== currentIndexingToken) return;
     if (!dims || vectors.length === 0) continue;
@@ -244,7 +287,7 @@ async function handleIndexItems(datasetKey: string, items: WorkerLegalItem[]) {
       nextIds.push(batch[j].id);
     }
 
-    // Publish partial progress cleanly so search works immediately even before 100% completion
+    // Publish partial progress cleanly so search already covers encoded items immediately
     activeDatasetKey = datasetKey;
     indexedIds = nextIds;
     embeddingDim = dim;
@@ -254,8 +297,7 @@ async function handleIndexItems(datasetKey: string, items: WorkerLegalItem[]) {
       postOut({ type: 'INDEX_PROGRESS', indexed: nextIds.length, total });
     }
 
-    // Brief yield between small batches keeps worker responsive to incoming SEMANTIC_SEARCH messages
-    await new Promise(r => setTimeout(r, 12));
+    await new Promise(r => setTimeout(r, 10));
   }
 
   if (myToken !== currentIndexingToken || !matrix || dim <= 0) return;
@@ -276,6 +318,7 @@ async function handleIndexItems(datasetKey: string, items: WorkerLegalItem[]) {
     ids: nextIds,
     dim,
     buffer: clonedBuffer,
+    savedAt: Date.now(),
   });
 
   postOut({ type: 'INDEX_COMPLETE', datasetKey, count: nextIds.length, fromCache: false });
@@ -283,17 +326,29 @@ async function handleIndexItems(datasetKey: string, items: WorkerLegalItem[]) {
 
 async function handleSemanticSearch(requestId: string, query: string, topK = 6) {
   pendingSearchPriority += 1;
+  const startedAt = performance.now();
   try {
     const clean = (query || '').trim();
     if (!clean || !packedVectors || !embeddingDim || indexedIds.length === 0) {
-      postOut({ type: 'SEARCH_RESULT', requestId, matches: [] });
+      postOut({
+        type: 'SEARCH_RESULT',
+        requestId,
+        matches: [],
+        elapsedMs: Math.round(performance.now() - startedAt),
+      });
       return;
     }
 
+    // Encode ONLY the user's spoken query and compare against pre-computed/cached vectors (<50ms)
     const extractor = await getOrCreateExtractor();
     const { dims, vectors } = await embedTexts(extractor, [clean]);
     if (!dims || vectors.length === 0 || dims !== embeddingDim) {
-      postOut({ type: 'SEARCH_RESULT', requestId, matches: [] });
+      postOut({
+        type: 'SEARCH_RESULT',
+        requestId,
+        matches: [],
+        elapsedMs: Math.round(performance.now() - startedAt),
+      });
       return;
     }
 
@@ -302,7 +357,6 @@ async function handleSemanticSearch(requestId: string, query: string, topK = 6) 
     const dim = embeddingDim;
     const mat = packedVectors;
 
-    // Maintain a compact sorted top-K buffer without allocating thousands of temporary objects
     const limit = Math.max(1, Math.min(20, topK));
     const topMatches: Array<{ idx: number; score: number }> = [];
 
@@ -326,6 +380,7 @@ async function handleSemanticSearch(requestId: string, query: string, topK = 6) 
         id: indexedIds[m.idx],
         score: m.score,
       })),
+      elapsedMs: Math.round(performance.now() - startedAt),
     });
   } catch (err: any) {
     postOut({

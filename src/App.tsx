@@ -558,9 +558,9 @@ export default function App() {
 
   useEffect(() => {
     if (allRows.length > 0) {
-      syncRowsWithSemanticBrain(allRows, cachedDafaMap);
+      syncRowsWithSemanticBrain(allRows, cachedDafaMap, cachedPdfSummaries);
     }
-  }, [allRows, cachedDafaMap]);
+  }, [allRows, cachedDafaMap, cachedPdfSummaries]);
 
   const summaryCoverage = useMemo(
     () =>

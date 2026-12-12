@@ -1,5 +1,9 @@
 import Fuse from 'fuse.js';
-import type { LegalRow, StoredDafaSummaryRecord } from '../types';
+import type {
+  LegalRow,
+  StoredDafaSummaryRecord,
+  StoredPdfSummaryRecord,
+} from '../types';
 import {
   getDisplaySectionId,
   getDisplaySectionTitle,
@@ -49,6 +53,8 @@ interface FuseRowEntry {
   titleName: string;
   anusuchiTitle: string;
   summaryText: string;
+  normMeta: string;
+  normSummary: string;
 }
 
 export function getCanonicalLegalRowKey(row: LegalRow): string {
@@ -59,25 +65,103 @@ export function getCanonicalLegalRowKey(row: LegalRow): string {
   return `${row.folder_id || ''}__${row.subfolder_id || ''}__${row.pdf_path || row.pdf_name || ''}__${sec}__${anu}__${pg}__${title}`;
 }
 
+function buildPdfSummaryOverviewIndex(
+  pdfSummaries?: StoredPdfSummaryRecord[]
+): Map<string, string> {
+  const map = new Map<string, string>();
+  if (!pdfSummaries || pdfSummaries.length === 0) return map;
+  for (const ps of pdfSummaries) {
+    const key = canonicalDedupDocKey(ps.pdfName || ps.pdfPath);
+    if (!key || map.has(key)) continue;
+    const overview = (ps.overview || '').replace(/\s+/g, ' ').trim();
+    if (overview) map.set(key, overview.slice(0, 260));
+  }
+  return map;
+}
+
 function pickPreferredSummaryText(
   row: LegalRow,
   dafaMap?: Map<string, StoredDafaSummaryRecord>,
-  canonicalIdx?: ReturnType<typeof getCachedCanonicalDafaLookupIndex<StoredDafaSummaryRecord>>
+  canonicalIdx?: ReturnType<typeof getCachedCanonicalDafaLookupIndex<StoredDafaSummaryRecord>>,
+  pdfOverviewByDocKey?: Map<string, string>
 ): string {
-  if (!dafaMap || dafaMap.size === 0) return '';
+  // Check any inline summary text directly embedded on the LegalRow object if present
+  const inlineRaw = row as unknown as Record<string, unknown>;
+  const inlineSummary = [
+    typeof inlineRaw.summary === 'string' ? inlineRaw.summary : '',
+    typeof inlineRaw.summaryNepali === 'string' ? inlineRaw.summaryNepali : '',
+    typeof inlineRaw.offlineSummary === 'string' ? inlineRaw.offlineSummary : '',
+    typeof inlineRaw.description === 'string' ? inlineRaw.description : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+
   const rec =
-    (canonicalIdx ? findBestDafaRecordForRow(row, dafaMap, canonicalIdx) : undefined) ||
-    dafaMap.get(buildDafaSummaryDocId(row));
-  if (!rec) return '';
+    dafaMap && dafaMap.size > 0
+      ? (canonicalIdx ? findBestDafaRecordForRow(row, dafaMap, canonicalIdx) : undefined) ||
+        dafaMap.get(buildDafaSummaryDocId(row))
+      : undefined;
+
+  if (!rec) {
+    if (inlineSummary) return inlineSummary.replace(/\s+/g, ' ').trim().slice(0, 950);
+    if (pdfOverviewByDocKey && pdfOverviewByDocKey.size > 0) {
+      const docKey = canonicalDedupDocKey(row.pdf_name || row.pdf_path);
+      if (docKey) return pdfOverviewByDocKey.get(docKey) || '';
+    }
+    return '';
+  }
+
+  const updafaDetails = Array.isArray(rec.updafaItems)
+    ? rec.updafaItems
+        .slice(0, 6)
+        .map(u => {
+          const obs = Array.isArray(u.obligations) ? u.obligations.slice(0, 2).join(' ') : '';
+          return [u.label || '', u.title || '', u.summaryNepali || '', obs]
+            .filter(Boolean)
+            .join(' ');
+        })
+        .filter(Boolean)
+        .join(' | ')
+    : '';
+
   return [
+    inlineSummary,
     rec.summaryNepali || '',
-    rec.updafaSummary || '',
-    ...(rec.keyObligations || []).slice(0, 2),
+    updafaDetails || rec.updafaSummary || '',
+    ...(rec.keyObligations || []).slice(0, 3),
   ]
     .filter(Boolean)
     .join(' ')
-    .slice(0, 260)
-    .trim();
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 950);
+}
+
+/**
+ * Computes a fast deterministic dual-32bit FNV-1a content fingerprint across all
+ * indexed (id, searchText) items so IndexedDB vectors automatically stay in sync
+ * whenever rows or offline summaries are updated.
+ */
+function computeDatasetContentHash(items: WorkerLegalItem[]): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < items.length; i++) {
+    const id = items[i].id;
+    const text = items[i].searchText;
+    for (let j = 0; j < id.length; j++) {
+      const c = id.charCodeAt(j);
+      h1 ^= c;
+      h1 = Math.imul(h1, 0x01000193);
+    }
+    for (let j = 0; j < text.length; j++) {
+      const c = text.charCodeAt(j);
+      h1 ^= c;
+      h1 = Math.imul(h1, 0x01000193);
+      h2 ^= c + ((j + 1) & 0xff);
+      h2 = Math.imul(h2, 0x85ebca6b);
+    }
+  }
+  return `${(h1 >>> 0).toString(36)}_${(h2 >>> 0).toString(36)}`;
 }
 
 // ---------- Singleton Worker & Index State ----------
@@ -86,12 +170,16 @@ const statusListeners = new Set<(status: SemanticBrainStatus) => void>();
 let workerInstance: Worker | null = null;
 let workerPreloadDone = false;
 let workerIndexedDatasetKey = '';
+let workerPostingDatasetKey = '';
 let preloadTimerId: number | null = null;
 let preloadStarted = false;
+let deferredIndexTimerId: number | null = null;
 
 let lastFuseRowsRef: LegalRow[] | null = null;
 let lastFuseDafaSize = -1;
+let lastFusePdfSummarySize = -1;
 let cachedFuseInstance: Fuse<FuseRowEntry> | null = null;
+let cachedEntries: FuseRowEntry[] = [];
 let cachedRowByKey = new Map<string, LegalRow>();
 let cachedWorkerItems: WorkerLegalItem[] = [];
 let cachedDatasetKey = '';
@@ -129,30 +217,38 @@ export function subscribeSemanticBrainStatus(
 
 function ensureIndexesBuilt(
   rows: LegalRow[],
-  cachedDafaMap?: Map<string, StoredDafaSummaryRecord>
+  cachedDafaMap?: Map<string, StoredDafaSummaryRecord>,
+  cachedPdfSummaries?: StoredPdfSummaryRecord[]
 ): {
   fuse: Fuse<FuseRowEntry>;
+  entries: FuseRowEntry[];
   rowByKey: Map<string, LegalRow>;
   workerItems: WorkerLegalItem[];
   datasetKey: string;
+  dafaSize: number;
 } {
   const dafaSize = cachedDafaMap?.size ?? 0;
+  const pdfSummarySize = cachedPdfSummaries?.length ?? 0;
   if (
     cachedFuseInstance &&
     lastFuseRowsRef === rows &&
-    lastFuseDafaSize === dafaSize
+    lastFuseDafaSize === dafaSize &&
+    lastFusePdfSummarySize === pdfSummarySize
   ) {
     return {
       fuse: cachedFuseInstance,
+      entries: cachedEntries,
       rowByKey: cachedRowByKey,
       workerItems: cachedWorkerItems,
       datasetKey: cachedDatasetKey,
+      dafaSize,
     };
   }
 
   const canonicalIdx = cachedDafaMap
     ? getCachedCanonicalDafaLookupIndex<StoredDafaSummaryRecord>(cachedDafaMap)
     : undefined;
+  const pdfOverviewByDocKey = buildPdfSummaryOverviewIndex(cachedPdfSummaries);
 
   const entries: FuseRowEntry[] = [];
   const nextRowByKey = new Map<string, LegalRow>();
@@ -169,8 +265,20 @@ function ensureIndexesBuilt(
     const displayAnuId = formatAnusuchiIdOnly(r.anusuchi_id) || r.anusuchi_id || '';
     const displayTitle = getDisplaySectionTitle(r) || r.title_name || '';
     const displayAnuTitle = formatAnusuchiTitleClean(r.anusuchi_title) || r.anusuchi_title || '';
-    const summaryText = pickPreferredSummaryText(r, cachedDafaMap, canonicalIdx);
+    const summaryText = pickPreferredSummaryText(
+      r,
+      cachedDafaMap,
+      canonicalIdx,
+      pdfOverviewByDocKey
+    );
     const isLinking = isLinkingCompendiumFolder(r.folder_id || r.folder_name || r.pdf_path);
+
+    const normMeta = normalizeSearchText(
+      toAsciiDigits(
+        `${r.folder_name || ''} ${r.subfolder_name || ''} ${r.pdf_name || ''} ${displaySecId} ${displayAnuId} ${displayTitle} ${displayAnuTitle}`
+      )
+    );
+    const normSummary = normalizeSearchText(toAsciiDigits(summaryText));
 
     entries.push({
       key: rowKey,
@@ -182,7 +290,9 @@ function ensureIndexesBuilt(
       idText: `${displaySecId} ${displayAnuId}`.trim(),
       titleName: displayTitle,
       anusuchiTitle: displayAnuTitle,
-      summaryText,
+      summaryText: summaryText.slice(0, 180),
+      normMeta,
+      normSummary,
     });
 
     // Deduplicate Folder 10/11/12 mirrors in the embedding matrix while keeping primary folders first
@@ -193,55 +303,82 @@ function ensureIndexesBuilt(
     if (!isLinking || !seenCanonicalForWorker.has(workerDedupKey)) {
       seenCanonicalForWorker.add(workerDedupKey);
       const compactDocName = (r.pdf_name || '').replace(/\.pdf$/gi, '').replace(/\([^)]*\)/g, '').trim();
-      const semanticLine = [
-        compactDocName,
+      const idLabel = [displaySecId, displayAnuId].filter(Boolean).join(' ');
+      // Enriched searchText: Folder Name + Subfolder Name + PDF Name + ID + Title Name + अनुसूची Title + Offline Summary
+      const searchText = [
         r.folder_name || '',
         r.subfolder_name || '',
-        displaySecId || displayAnuId,
+        compactDocName,
+        idLabel,
         displayTitle,
         displayAnuTitle,
-        summaryText.slice(0, 160),
+        summaryText.slice(0, 520),
       ]
         .filter(Boolean)
         .join(' | ');
 
       workerItems.push({
         id: rowKey,
-        text: semanticLine,
+        searchText,
       });
     }
   }
 
   const fuse = new Fuse(entries, {
     includeScore: true,
-    ignoreLocation: true,
-    threshold: 0.44,
+    ignoreLocation: false,
+    location: 0,
+    distance: 140,
+    threshold: 0.42,
     minMatchCharLength: 2,
     keys: [
-      { name: 'titleName', weight: 0.32 },
+      { name: 'titleName', weight: 0.34 },
       { name: 'pdfName', weight: 0.24 },
       { name: 'anusuchiTitle', weight: 0.18 },
       { name: 'summaryText', weight: 0.14 },
       { name: 'idText', weight: 0.06 },
-      { name: 'folderName', weight: 0.03 },
-      { name: 'subfolderName', weight: 0.03 },
+      { name: 'folderName', weight: 0.02 },
+      { name: 'subfolderName', weight: 0.02 },
     ],
   });
 
-  const nextDatasetKey = `minilm_q4_v1__rows_${rows.length}__items_${workerItems.length}__dafa_${dafaSize > 0 ? 1 : 0}`;
+  const contentHash = computeDatasetContentHash(workerItems);
+  const nextDatasetKey = `minilm_q4_v2_${contentHash}_n${workerItems.length}`;
   lastFuseRowsRef = rows;
   lastFuseDafaSize = dafaSize;
+  lastFusePdfSummarySize = pdfSummarySize;
   cachedFuseInstance = fuse;
+  cachedEntries = entries;
   cachedRowByKey = nextRowByKey;
   cachedWorkerItems = workerItems;
   cachedDatasetKey = nextDatasetKey;
 
   return {
     fuse,
+    entries,
     rowByKey: nextRowByKey,
     workerItems,
     datasetKey: nextDatasetKey,
+    dafaSize,
   };
+}
+
+function postIndexItemsToWorker(worker: Worker, datasetKey: string, items: WorkerLegalItem[]): void {
+  if (workerIndexedDatasetKey === datasetKey || workerPostingDatasetKey === datasetKey) {
+    return;
+  }
+  if (deferredIndexTimerId !== null) {
+    window.clearTimeout(deferredIndexTimerId);
+    deferredIndexTimerId = null;
+  }
+  workerPostingDatasetKey = datasetKey;
+  emitStatus('indexing');
+  const payload: AiWorkerInMessage = {
+    type: 'INDEX_ITEMS',
+    datasetKey,
+    items,
+  };
+  worker.postMessage(payload);
 }
 
 function getOrCreateWorker(): Worker | null {
@@ -261,13 +398,24 @@ function getOrCreateWorker(): Worker | null {
       if (msg.type === 'PRELOAD_COMPLETE') {
         workerPreloadDone = true;
         if (cachedWorkerItems.length > 0 && cachedDatasetKey && workerIndexedDatasetKey !== cachedDatasetKey) {
-          emitStatus('indexing');
-          const payload: AiWorkerInMessage = {
-            type: 'INDEX_ITEMS',
-            datasetKey: cachedDatasetKey,
-            items: cachedWorkerItems,
-          };
-          worker.postMessage(payload);
+          if (lastFuseDafaSize > 0) {
+            postIndexItemsToWorker(worker, cachedDatasetKey, cachedWorkerItems);
+          } else {
+            // Brief grace window if offline summaries are still arriving right after initial mount
+            if (deferredIndexTimerId !== null) window.clearTimeout(deferredIndexTimerId);
+            deferredIndexTimerId = window.setTimeout(() => {
+              deferredIndexTimerId = null;
+              if (
+                workerPreloadDone &&
+                workerInstance &&
+                cachedWorkerItems.length > 0 &&
+                cachedDatasetKey &&
+                workerIndexedDatasetKey !== cachedDatasetKey
+              ) {
+                postIndexItemsToWorker(workerInstance, cachedDatasetKey, cachedWorkerItems);
+              }
+            }, 1400);
+          }
         } else {
           emitStatus('ready');
         }
@@ -281,6 +429,9 @@ function getOrCreateWorker(): Worker | null {
 
       if (msg.type === 'INDEX_COMPLETE') {
         workerIndexedDatasetKey = msg.datasetKey;
+        if (workerPostingDatasetKey === msg.datasetKey) {
+          workerPostingDatasetKey = '';
+        }
         emitStatus('ready');
         return;
       }
@@ -353,25 +504,40 @@ export function scheduleSilentAiPreload(delayMs = 3000): () => void {
 }
 
 /**
- * Keeps the Web Worker semantic index synced with the loaded dataset once the background
- * model preload has finished cleanly.
+ * Keeps the Web Worker semantic index synced with the loaded dataset + offline summaries
+ * once the background model preload has finished cleanly.
  */
 export function syncRowsWithSemanticBrain(
   rows: LegalRow[],
-  cachedDafaMap?: Map<string, StoredDafaSummaryRecord>
+  cachedDafaMap?: Map<string, StoredDafaSummaryRecord>,
+  cachedPdfSummaries?: StoredPdfSummaryRecord[]
 ): void {
   if (!rows || rows.length === 0) return;
-  const { workerItems, datasetKey } = ensureIndexesBuilt(rows, cachedDafaMap);
+  const { workerItems, datasetKey, dafaSize } = ensureIndexesBuilt(
+    rows,
+    cachedDafaMap,
+    cachedPdfSummaries
+  );
   if (!workerPreloadDone || !workerInstance) return;
   if (workerIndexedDatasetKey === datasetKey) return;
 
-  emitStatus('indexing');
-  const payload: AiWorkerInMessage = {
-    type: 'INDEX_ITEMS',
-    datasetKey,
-    items: workerItems,
-  };
-  workerInstance.postMessage(payload);
+  if (dafaSize > 0) {
+    postIndexItemsToWorker(workerInstance, datasetKey, workerItems);
+  } else {
+    if (deferredIndexTimerId !== null) window.clearTimeout(deferredIndexTimerId);
+    deferredIndexTimerId = window.setTimeout(() => {
+      deferredIndexTimerId = null;
+      if (
+        workerPreloadDone &&
+        workerInstance &&
+        cachedWorkerItems.length > 0 &&
+        cachedDatasetKey &&
+        workerIndexedDatasetKey !== cachedDatasetKey
+      ) {
+        postIndexItemsToWorker(workerInstance, cachedDatasetKey, cachedWorkerItems);
+      }
+    }, 1400);
+  }
 }
 
 async function runWorkerSemanticSearch(
@@ -466,7 +632,7 @@ function buildFuseSearchCandidates(rawQuery: string): {
   const contentTokens = normalizeSearchText(toAsciiDigits(rawQuery))
     .split(/\s+/)
     .map(t => t.trim())
-    .filter(t => t.length >= 2 && !FUSE_FILLER_STOPWORDS.has(t));
+    .filter(t => (t.length >= 2 || /^[0-9]+$/.test(t)) && !FUSE_FILLER_STOPWORDS.has(t));
 
   const combined = Array.from(new Set([...bridgeTerms, ...contentTokens])).slice(0, 6);
   const primaryQuery = combined.length > 0 ? combined.join(' ') : rawQuery.trim();
@@ -483,70 +649,149 @@ export async function querySemanticBrainHybrid(
   query: string,
   rows: LegalRow[],
   cachedDafaMap?: Map<string, StoredDafaSummaryRecord>,
-  topK = 5
+  topK = 5,
+  cachedPdfSummaries?: StoredPdfSummaryRecord[]
 ): Promise<HybridSemanticResult> {
   const clean = (query || '').trim();
   if (!clean || !rows || rows.length === 0) {
     return { bestRow: null, topHits: [], usedSemanticAi: false, fuseMatchedCount: 0 };
   }
 
-  const { fuse, rowByKey, workerItems, datasetKey } = ensureIndexesBuilt(rows, cachedDafaMap);
+  const { fuse, entries, rowByKey, workerItems, datasetKey, dafaSize } = ensureIndexesBuilt(
+    rows,
+    cachedDafaMap,
+    cachedPdfSummaries
+  );
 
-  // Kick off background indexing silently if model already preloaded but dataset key updated
-  if (workerPreloadDone && workerInstance && workerIndexedDatasetKey !== datasetKey) {
-    const payload: AiWorkerInMessage = {
-      type: 'INDEX_ITEMS',
-      datasetKey,
-      items: workerItems,
-    };
-    workerInstance.postMessage(payload);
+  // Kick off background indexing silently if model already preloaded and not yet indexed/in-flight
+  if (
+    workerPreloadDone &&
+    workerInstance &&
+    workerIndexedDatasetKey !== datasetKey &&
+    workerPostingDatasetKey !== datasetKey &&
+    (dafaSize > 0 || deferredIndexTimerId === null)
+  ) {
+    postIndexItemsToWorker(workerInstance, datasetKey, workerItems);
   }
 
-  // 1. Instant 0ms Fuse.js multi-token fuzzy search across Folder/Subfolder/PDF/ID/Title/अनुसूची + Summary
+  // 1A. Ultra-fast <5ms deterministic multi-term & phrase coverage scan across ALL 10 columns + full offline summaries
   const { primaryQuery, bridgeTerms } = buildFuseSearchCandidates(clean);
-  const queryTerms = Array.from(
-    new Set([
-      ...bridgeTerms,
-      ...primaryQuery.split(/\s+/).filter(t => t.length >= 2),
-    ])
-  ).slice(0, 5);
+  const normalizedContentTokens = normalizeSearchText(toAsciiDigits(clean))
+    .split(/\s+/)
+    .map(t => t.trim())
+    .filter(t => (t.length >= 2 || /^[0-9]+$/.test(t)) && !FUSE_FILLER_STOPWORDS.has(t));
+  const normalizedBridgeTerms = bridgeTerms
+    .map(b => normalizeSearchText(toAsciiDigits(b)))
+    .filter(Boolean);
+  const allScanTerms = Array.from(
+    new Set([...normalizedBridgeTerms, ...normalizedContentTokens])
+  ).slice(0, 8);
+  const termMatchers = allScanTerms.map((tok, t) => ({
+    tok,
+    isBridge: t < normalizedBridgeTerms.length,
+    isNumeric: /^[0-9]+$/.test(tok),
+    numRegex: /^[0-9]+$/.test(tok) ? new RegExp(`(?:^|\\s)${tok}(?:\\s|$)`) : null,
+  }));
+  const phraseBigrams: string[] = [];
+  for (let i = 0; i + 1 < normalizedContentTokens.length && phraseBigrams.length < 4; i++) {
+    phraseBigrams.push(`${normalizedContentTokens[i]} ${normalizedContentTokens[i + 1]}`);
+  }
 
   const scoreMap = new Map<
     string,
     { row: LegalRow; fuseScore: number; matchedTerms: number; semanticScore: number }
   >();
 
-  const searchBatch: Array<{ term: string; weight: number }> = queryTerms.map((term, idx) => ({
-    term,
-    weight: bridgeTerms.includes(term) ? (idx === 0 ? 1.15 : 0.95) : 0.85,
-  }));
-  if (primaryQuery && !queryTerms.includes(primaryQuery)) {
-    searchBatch.unshift({ term: primaryQuery, weight: 1.0 });
+  let totalFuseHits = 0;
+  let topFastScore = 0;
+  let fastCount = 0;
+  if (termMatchers.length > 0) {
+    const fastTop: Array<{ entry: FuseRowEntry; score: number; matched: number }> = [];
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      let matchedDistinct = 0;
+      let weightedSum = 0;
+      for (let t = 0; t < termMatchers.length; t++) {
+        const m = termMatchers[t];
+        const inMeta = m.numRegex ? m.numRegex.test(e.normMeta) : e.normMeta.includes(m.tok);
+        const inSummary = !inMeta && !m.isNumeric && e.normSummary.includes(m.tok);
+        if (inMeta || inSummary) {
+          matchedDistinct += 1;
+          weightedSum += inMeta ? (m.isBridge ? 1.25 : m.isNumeric ? 1.35 : 1.0) : m.isBridge ? 0.95 : 0.72;
+        }
+      }
+      if (matchedDistinct === 0) continue;
+
+      let bigramBonus = 0;
+      for (let b = 0; b < phraseBigrams.length; b++) {
+        const bg = phraseBigrams[b];
+        if (e.normMeta.includes(bg)) bigramBonus += 0.16;
+        else if (e.normSummary.includes(bg)) bigramBonus += 0.12;
+      }
+
+      const coverageRatio = matchedDistinct / termMatchers.length;
+      const avgQuality = weightedSum / termMatchers.length;
+      const primaryBonus = e.isLinking ? 0 : 0.05;
+      const scanScore = Math.min(
+        0.98,
+        coverageRatio * 0.56 + avgQuality * 0.28 + Math.min(0.24, bigramBonus) + primaryBonus
+      );
+      if (scanScore >= 0.24) {
+        totalFuseHits += 1;
+        if (fastTop.length < 24 || scanScore > fastTop[fastTop.length - 1].score) {
+          fastTop.push({ entry: e, score: scanScore, matched: matchedDistinct });
+          fastTop.sort((a, b) => b.score - a.score);
+          if (fastTop.length > 24) fastTop.length = 24;
+        }
+      }
+    }
+
+    topFastScore = fastTop[0]?.score ?? 0;
+    fastCount = fastTop.length;
+    for (const item of fastTop) {
+      scoreMap.set(item.entry.key, {
+        row: item.entry.row,
+        fuseScore: item.score,
+        matchedTerms: item.matched,
+        semanticScore: 0,
+      });
+    }
   }
 
-  let totalFuseHits = 0;
-  for (const { term, weight } of searchBatch) {
-    const res = fuse.search(term, { limit: Math.max(12, topK * 3) });
-    totalFuseHits += res.length;
-    const seenInTerm = new Set<string>();
-    for (const item of res) {
-      const key = item.item.key;
-      if (seenInTerm.has(key)) continue;
-      seenInTerm.add(key);
-      const rawFuse = typeof item.score === 'number' ? Math.max(0, 1 - item.score) : 0.4;
-      const contrib = rawFuse * weight;
-      const prev = scoreMap.get(key);
-      if (!prev) {
-        const primaryBonus = item.item.isLinking ? 0 : 0.06;
-        scoreMap.set(key, {
-          row: item.item.row,
-          fuseScore: Math.min(0.98, contrib * 0.65 + primaryBonus),
-          matchedTerms: 1,
-          semanticScore: 0,
-        });
-      } else {
-        prev.matchedTerms += 1;
-        prev.fuseScore = Math.min(0.98, prev.fuseScore + contrib * 0.35);
+  // 1B. Lean Fuse.js fuzzy rescue ONLY when exact/normalized scan lacks high-confidence coverage
+  if (fastCount < 2 || topFastScore < 0.70) {
+    const fuzzyTerms = Array.from(
+      new Set([
+        ...bridgeTerms.slice(0, 2),
+        ...primaryQuery
+          .split(/\s+/)
+          .filter(t => t.length >= 2)
+          .slice(0, 2),
+      ])
+    ).slice(0, 3);
+
+    for (const term of fuzzyTerms) {
+      const res = fuse.search(term, { limit: Math.max(10, topK * 2) });
+      totalFuseHits += res.length;
+      const seenInTerm = new Set<string>();
+      for (const item of res) {
+        const key = item.item.key;
+        if (seenInTerm.has(key)) continue;
+        seenInTerm.add(key);
+        const rawFuse = typeof item.score === 'number' ? Math.max(0, 1 - item.score) : 0.35;
+        const boost = rawFuse * 0.22;
+        const prev = scoreMap.get(key);
+        if (!prev) {
+          const primaryBonus = item.item.isLinking ? 0 : 0.04;
+          scoreMap.set(key, {
+            row: item.item.row,
+            fuseScore: Math.min(0.75, rawFuse * 0.42 + primaryBonus),
+            matchedTerms: 1,
+            semanticScore: 0,
+          });
+        } else {
+          prev.fuseScore = Math.min(0.98, prev.fuseScore + boost * 0.4);
+        }
       }
     }
   }
