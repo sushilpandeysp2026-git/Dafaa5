@@ -49,7 +49,7 @@ async function readJsonBodySafe(req: any, maxBytes = 18 * 1024 * 1024): Promise<
 async function resolveUserGeminiCredentials(
   req: any,
   body: Record<string, any> = {},
-  allowPublicServerPool = false
+  _allowPublicServerPool = false
 ): Promise<{
   userApiKey?: string;
   preferredModel?: string;
@@ -66,7 +66,7 @@ async function resolveUserGeminiCredentials(
       userApiKey: bodyKey,
       preferredModel: bodyModel,
       preferredVertexai: bodyVertex,
-      allowServerKey: allowPublicServerPool,
+      allowServerKey: false,
     };
   }
 
@@ -88,28 +88,27 @@ async function resolveUserGeminiCredentials(
           preferredModel: bodyModel || saved.preferredModel,
           preferredVertexai:
             bodyVertex !== undefined ? bodyVertex : saved.preferredVertexai,
-          allowServerKey: isPrivileged || allowPublicServerPool,
+          allowServerKey: isPrivileged,
         };
       }
-      if (!isPrivileged && !allowPublicServerPool) {
-        throw new GeminiServiceError(
-          403,
-          'Owner को सर्भर Gemini Key सामान्य प्रयोगकर्ताका लागि प्रयोग हुँदैन। Google Sign-In बाट प्रयोगकर्ताको व्यक्तिगत Gemini API Key स्वतः प्राप्त गर्न नसकिने भएकाले AI जवाफ केवल अधिकृत (Owner/Admin) खाताबाट मात्र उपलब्ध छ।'
-        );
+      if (isPrivileged) {
+        return {
+          preferredModel: bodyModel,
+          preferredVertexai: bodyVertex,
+          allowServerKey: true,
+        };
       }
-      return {
-        preferredModel: bodyModel,
-        preferredVertexai: bodyVertex,
-        allowServerKey: true,
-      };
+      throw new GeminiServiceError(
+        403,
+        'Owner को सर्भर Gemini Key सामान्य प्रयोगकर्ताका लागि प्रयोग हुँदैन। कृपया बाह्य इन्टरनेट वा Gemini AI को लागि आफ्नै व्यक्तिगत Gemini API Key राख्नुहोस्।'
+      );
     }
   }
 
-  return {
-    preferredModel: bodyModel,
-    preferredVertexai: bodyVertex,
-    allowServerKey: allowPublicServerPool,
-  };
+  throw new GeminiServiceError(
+    403,
+    'Owner को सर्भर Gemini Key सार्वजनिक रूपमा प्रयोग हुँदैन। कृपया आफ्नै व्यक्तिगत Gemini API Key राख्नुहोस् (वा Gemini Key बिना नै स्थानीय खोज र आवाज निर्देशन चलाउनुहोस्)।'
+  );
 }
 
 function sendGeminiErrorJson(res: any, err: any, fallbackMessage: string) {
@@ -153,20 +152,7 @@ export default async function handler(req: any, res: any) {
     }
 
     if (action === 'tts') {
-      let ttsCreds = {
-        userApiKey: body?.userApiKey ? String(body.userApiKey).trim() : undefined,
-        preferredModel: body?.preferredModel ? String(body.preferredModel) : undefined,
-        preferredVertexai:
-          typeof body?.preferredVertexai === 'boolean' ? body.preferredVertexai : undefined,
-        allowServerKey: true,
-      };
-      try {
-        const resolved = await resolveUserGeminiCredentials(req, body);
-        ttsCreds = { ...ttsCreds, ...resolved, allowServerKey: true };
-      } catch {
-        // Fall back to server key for public TTS narration
-      }
-
+      const ttsCreds = await resolveUserGeminiCredentials(req, body, false);
       const { text, style, language, ttsModel } = body;
       const safeVoice = 'Sadaltager' as const;
       const safeStyle = 'nepali_documentary' as const;
@@ -182,18 +168,12 @@ export default async function handler(req: any, res: any) {
         ttsModel: safeTtsModel,
         userApiKey: ttsCreds.userApiKey,
         preferredVertexai: ttsCreds.preferredVertexai,
-        allowServerKey: true,
+        allowServerKey: ttsCreds.allowServerKey,
       });
       return res.status(200).json({ success: true, audioBase64 });
     }
 
-    const isPublicSearchAction =
-      action === 'smart-search' ||
-      action === 'search-grounding' ||
-      action === 'chat' ||
-      action === 'analyze-document' ||
-      action === 'generate-report';
-    const creds = await resolveUserGeminiCredentials(req, body, isPublicSearchAction);
+    const creds = await resolveUserGeminiCredentials(req, body, false);
 
     if (action === 'transcribe') {
       const result = await transcribeAudioWithGemini(

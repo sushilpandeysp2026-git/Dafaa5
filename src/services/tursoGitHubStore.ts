@@ -82,34 +82,16 @@ function stripWrappingQuotes(raw: unknown): string {
   return s;
 }
 
-function readFirebaseConfigSafe(): {
+function readBundledFirebaseAppletConfig(): {
   apiKey?: string;
   projectId?: string;
   firestoreDatabaseId?: string;
+  oAuthClientId?: string;
 } {
-  const envApiKey = stripWrappingQuotes(
-    process.env.FIREBASE_API_KEY || process.env.VITE_FIREBASE_API_KEY || ''
-  );
-  const envProjectId = stripWrappingQuotes(
-    process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || ''
-  );
-  const envDbId = stripWrappingQuotes(
-    process.env.FIREBASE_FIRESTORE_DATABASE_ID ||
-      process.env.VITE_FIREBASE_FIRESTORE_DATABASE_ID ||
-      ''
-  );
-  if (envApiKey) {
-    return {
-      apiKey: envApiKey,
-      projectId: envProjectId || undefined,
-      firestoreDatabaseId: envDbId || undefined,
-    };
-  }
-
   try {
     const req = createRequire(import.meta.url);
     const bundled = req('../../firebase-applet-config.json');
-    if (bundled && typeof bundled === 'object' && bundled.apiKey) {
+    if (bundled && typeof bundled === 'object') {
       return bundled;
     }
   } catch {
@@ -138,6 +120,52 @@ function readFirebaseConfigSafe(): {
   }
   return {};
 }
+
+function readFirebaseConfigSafe(): {
+  apiKey?: string;
+  projectId?: string;
+  firestoreDatabaseId?: string;
+  oAuthClientId?: string;
+} {
+  const bundled = readBundledFirebaseAppletConfig();
+  const envApiKey = stripWrappingQuotes(
+    process.env.FIREBASE_API_KEY || process.env.VITE_FIREBASE_API_KEY || ''
+  );
+  const envProjectId = stripWrappingQuotes(
+    process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || ''
+  );
+  const envDbId = stripWrappingQuotes(
+    process.env.FIREBASE_FIRESTORE_DATABASE_ID ||
+      process.env.VITE_FIREBASE_FIRESTORE_DATABASE_ID ||
+      ''
+  );
+  const envOAuthClientId = stripWrappingQuotes(
+    process.env.GOOGLE_CLIENT_ID || process.env.VITE_GOOGLE_CLIENT_ID || ''
+  );
+  if (envApiKey) {
+    return {
+      apiKey: envApiKey,
+      projectId: envProjectId || bundled.projectId || undefined,
+      firestoreDatabaseId: envDbId || bundled.firestoreDatabaseId || undefined,
+      oAuthClientId: envOAuthClientId || bundled.oAuthClientId || undefined,
+    };
+  }
+  return {
+    ...bundled,
+    oAuthClientId: envOAuthClientId || bundled.oAuthClientId || undefined,
+  };
+}
+
+function getAllowedGoogleClientIds(cfg: { oAuthClientId?: string }): string[] {
+  const candidates = [
+    stripWrappingQuotes(process.env.GOOGLE_CLIENT_ID || ''),
+    stripWrappingQuotes(process.env.VITE_GOOGLE_CLIENT_ID || ''),
+    stripWrappingQuotes(cfg.oAuthClientId || ''),
+  ].filter(Boolean);
+  return Array.from(new Set(candidates));
+}
+
+
 
 function cleanEnvToken(raw: unknown): string {
   let s = stripWrappingQuotes(raw);
@@ -535,6 +563,61 @@ function parseJsonArray<T = string>(raw: unknown): T[] {
   }
 }
 
+async function verifyDirectGoogleAccessToken(
+  token: string,
+  allowedClientIds: string[]
+): Promise<{ uid: string; email: string; displayName: string }> {
+  if (allowedClientIds.length === 0) {
+    throw new Error('Google Sign-In Client ID कन्फिगर गरिएको छैन।');
+  }
+
+  const infoRes = await fetch(
+    `https://oauth2.googleapis.com/tokeninfo?access_token=${encodeURIComponent(token)}`
+  );
+  if (!infoRes.ok) {
+    throw new Error('अमान्य वा म्याद सकिएको Google लगइन टोकन। कृपया पुनः Google Sign-In गर्नुहोस्।');
+  }
+
+  const info = (await infoRes.json()) as any;
+  const aud = String(info?.aud || '').trim();
+  const azp = String(info?.azp || '').trim();
+  const audienceAllowed = allowedClientIds.some(id => id === aud || (azp && id === azp));
+  if (!audienceAllowed) {
+    throw new Error('यो Google लगइन टोकन यस एपको लागि मान्य छैन।');
+  }
+
+  const emailVerified = info?.email_verified === true || info?.email_verified === 'true';
+  const email = normalizeEmail(info?.email);
+  const sub = String(info?.sub || '').trim();
+  if (!email || !sub) {
+    throw new Error('Google खाता प्रमाणित हुन सकेन।');
+  }
+  if (!emailVerified) {
+    throw new Error('कृपया प्रमाणित Google इमेल खाता प्रयोग गर्नुहोस्।');
+  }
+
+  let displayName = email.split('@')[0] || 'प्रयोगकर्ता';
+  try {
+    const profileRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (profileRes.ok) {
+      const profile = (await profileRes.json()) as any;
+      if (typeof profile?.name === 'string' && profile.name.trim()) {
+        displayName = profile.name.trim();
+      }
+    }
+  } catch {
+    // non-fatal: fall back to email prefix
+  }
+
+  return {
+    uid: `google:${sub}`,
+    email,
+    displayName: displayName.slice(0, 120),
+  };
+}
+
 export async function verifyFirebaseTokenAndResolveRole(
   authHeader: string | undefined
 ): Promise<VerifiedTursoUser> {
@@ -546,37 +629,55 @@ export async function verifyFirebaseTokenAndResolveRole(
   }
 
   const cfg = readFirebaseConfigSafe();
-  if (!cfg.apiKey) {
-    throw new Error('Firebase कन्फिगरेसन (API Key) फेला परेन।');
-  }
+  const allowedGoogleClientIds = getAllowedGoogleClientIds(cfg);
+  const looksLikeJwt = token.split('.').length === 3;
 
-  const lookupRes = await fetch(
-    `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(cfg.apiKey)}`,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ idToken: token }),
+  let uid = '';
+  let email = '';
+  let displayName = 'प्रयोगकर्ता';
+
+  if (!looksLikeJwt) {
+    const verifiedGoogle = await verifyDirectGoogleAccessToken(token, allowedGoogleClientIds);
+    uid = verifiedGoogle.uid;
+    email = verifiedGoogle.email;
+    displayName = verifiedGoogle.displayName;
+  } else {
+    if (!cfg.apiKey) {
+      const verifiedGoogle = await verifyDirectGoogleAccessToken(token, allowedGoogleClientIds);
+      uid = verifiedGoogle.uid;
+      email = verifiedGoogle.email;
+      displayName = verifiedGoogle.displayName;
+    } else {
+      const lookupRes = await fetch(
+        `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(cfg.apiKey)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ idToken: token }),
+        }
+      );
+      if (!lookupRes.ok) {
+        const errJson = (await lookupRes.json().catch(() => null)) as any;
+        const fbMsg = String(errJson?.error?.message || '').trim();
+        const detail = fbMsg ? ` (${fbMsg})` : '';
+        throw new Error(`अमान्य वा म्याद सकिएको लगइन टोकन${detail}। कृपया पुनः Sign-In गर्नुहोस्।`);
+      }
+
+      const data = (await lookupRes.json()) as any;
+      const fbUser = Array.isArray(data?.users) ? data.users[0] : null;
+      if (!fbUser || !fbUser.localId || !fbUser.email) {
+        throw new Error('प्रयोगकर्ता प्रमाणित हुन सकेन।');
+      }
+      if (!fbUser.emailVerified) {
+        throw new Error('कृपया प्रमाणित Google इमेल खाता प्रयोग गर्नुहोस्।');
+      }
+
+      uid = String(fbUser.localId).trim();
+      email = normalizeEmail(fbUser.email);
+      displayName = String(fbUser.displayName || 'प्रयोगकर्ता').slice(0, 120);
     }
-  );
-  if (!lookupRes.ok) {
-    const errJson = (await lookupRes.json().catch(() => null)) as any;
-    const fbMsg = String(errJson?.error?.message || '').trim();
-    const detail = fbMsg ? ` (${fbMsg})` : '';
-    throw new Error(`अमान्य वा म्याद सकिएको लगइन टोकन${detail}। कृपया पुनः Sign-In गर्नुहोस्।`);
   }
 
-  const data = (await lookupRes.json()) as any;
-  const fbUser = Array.isArray(data?.users) ? data.users[0] : null;
-  if (!fbUser || !fbUser.localId || !fbUser.email) {
-    throw new Error('प्रयोगकर्ता प्रमाणित हुन सकेन।');
-  }
-  if (!fbUser.emailVerified) {
-    throw new Error('कृपया प्रमाणित Google इमेल खाता प्रयोग गर्नुहोस्।');
-  }
-
-  const uid = String(fbUser.localId).trim();
-  const email = normalizeEmail(fbUser.email);
-  const displayName = String(fbUser.displayName || 'प्रयोगकर्ता').slice(0, 120);
   const isOwner = isSingleOwnerMatch(email, uid);
 
   let isAdmin = false;
@@ -618,6 +719,16 @@ export async function verifyFirebaseTokenAndResolveRole(
           autoClaimedUid = true;
           // Sync updated data/admins.json to GitHub immediately
           await syncAdminsToGitHub().catch(() => null);
+          break;
+        }
+
+        // Match verified Google email across direct OAuth ('google:sub') and legacy provider UIDs
+        if (
+          rowEmail === email &&
+          rowUid &&
+          rowUid.startsWith('google:') !== uid.startsWith('google:')
+        ) {
+          isAdmin = true;
           break;
         }
       }

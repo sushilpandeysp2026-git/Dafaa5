@@ -196,6 +196,30 @@ export function stopAllVoicePlayback(): void {
   }
 }
 
+function detectAudioMimeType(bytes: Uint8Array, explicitMime?: string): string {
+  if (explicitMime && explicitMime.startsWith('audio/')) {
+    return explicitMime;
+  }
+  if (bytes.length >= 4) {
+    // RIFF....WAVE
+    if (bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46) {
+      return 'audio/wav';
+    }
+    // ID3 tag or MPEG frame sync (0xFF 0xE0..0xFF)
+    if (
+      (bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) ||
+      (bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0)
+    ) {
+      return 'audio/mpeg';
+    }
+    // OggS
+    if (bytes[0] === 0x4f && bytes[1] === 0x67 && bytes[2] === 0x67 && bytes[3] === 0x53) {
+      return 'audio/ogg';
+    }
+  }
+  return 'audio/mpeg';
+}
+
 function base64ToUint8Array(base64: string): Uint8Array {
   const clean = String(base64 || '')
     .replace(/^data:audio\/[^;]+;base64,/i, '')
@@ -254,6 +278,7 @@ function connectCinematicVoiceChain(
 export async function playTtsWavBase64(
   base64Audio: string,
   callbacks?: {
+    mimeType?: string;
     voiceStyle?: VoiceStylePref;
     onStart?: () => void;
     onEnd?: () => void;
@@ -326,7 +351,8 @@ export async function playTtsWavBase64(
     return 'stopped';
   }
 
-  const blob = new Blob([wavBytes as BlobPart], { type: 'audio/wav' });
+  const detectedMime = detectAudioMimeType(wavBytes, callbacks?.mimeType);
+  const blob = new Blob([wavBytes as BlobPart], { type: detectedMime });
   const objectUrl = URL.createObjectURL(blob);
   sharedObjectUrl = objectUrl;
 
@@ -426,6 +452,7 @@ export async function playTtsWavBase64(
 export function playTtsWavBase64AndWait(
   base64Audio: string,
   options?: {
+    mimeType?: string;
     voiceStyle?: VoiceStylePref;
     onStart?: () => void;
     isCancelled?: () => boolean;
@@ -445,6 +472,7 @@ export function playTtsWavBase64AndWait(
     };
 
     void playTtsWavBase64(base64Audio, {
+      mimeType: options?.mimeType,
       voiceStyle: options?.voiceStyle,
       onStart: () => {
         playbackToken = activeSpeechToken;
@@ -618,11 +646,11 @@ if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
 
 // Explicit male voice markers across Google Android, Samsung, Microsoft Windows, Apple iOS/macOS
 const MALE_HINTS =
-  /(male|purush|gents|man\b|boy\b|hemant|madhur|prabhat|ravi|rishi|tarun|ajay|vijay|deepak|sunil|anand|sanjay|guy|george|david|mark|alex|daniel|hia|hie|hid|him|mle|smh)/i;
+  /(sagar|ne-np-x-nem|\bnem\b|male|purush|gents|man\b|boy\b|hemant\b|madhur|prabhat|ravi|rishi|tarun|ajay|vijay|deepak|sunil|anand|sanjay|guy|george|david|mark|alex|daniel|hia|hie|hid|him|mle|smh)/i;
 
-// Known female voice markers (including Google's single female Nepali voice: ne-np-x-nep and "Nepali (Nepal)")
+// Known female voice markers (including Microsoft Hemkala and Google's single female Nepali voice: ne-np-x-nep)
 const FEMALE_HINTS =
-  /(female|mahila|woman|girl|lady|kalpana|swara|neerja|heera|lekha|priya|zira|samantha|victoria|karen|veena|kore|zephyr|susan|catherine|hazel|hib|hic|ne-np-x-nep|nepali\s*\(nepal\)|nepali\(nepal\))/i;
+  /(hemkala|hemanta|female|mahila|woman|girl|lady|kalpana|swara|neerja|heera|lekha|priya|zira|samantha|victoria|karen|veena|kore|zephyr|susan|catherine|hazel|hib|hic|ne-np-x-nep|nepali\s*\(nepal\)|nepali\(nepal\))/i;
 
 function pickBestSpeechVoice(
   lang: 'ne' | 'en',
@@ -643,12 +671,13 @@ function pickBestSpeechVoice(
   const isLocked = getStoredVoiceLock();
   const hasDevanagari = /[\u0900-\u097F]/.test(textSample);
 
-  // If voice lock is enabled and we already pinned a voice URI, reuse that exact voice consistently
+  // If voice lock is enabled and we already pinned a non-female voice URI, reuse that exact voice consistently
   if (isLocked && (hasDevanagari || lang === 'ne')) {
     const savedUri = pinnedSessionVoiceUri || getStoredLockedBrowserVoiceUri();
     if (savedUri) {
       const pinned = voices.find(v => v.voiceURI === savedUri || v.name === savedUri);
-      if (pinned) {
+      const pinnedDesc = `${pinned?.name || ''} ${pinned?.voiceURI || ''}`.toLowerCase();
+      if (pinned && !FEMALE_HINTS.test(pinnedDesc)) {
         return pinned;
       }
     }
@@ -690,13 +719,13 @@ function pickBestSpeechVoice(
       score = 30000;
     } else if (isNativeNepali && !isExplicitFemale) {
       score = 24000;
-    } else if (isNativeNepali) {
-      score = 19000;
     } else if (isDevanagariLang && isExplicitMale) {
-      score = 13000;
+      score = 20000;
       if (/hia|hie|hid|hemant|madhur|rishi|prabhat/i.test(nameUri)) {
         score += 2000;
       }
+    } else if (isNativeNepali) {
+      score = 13000;
     } else if (isDevanagariLang && !isExplicitFemale) {
       score = 9000;
     } else if (isDevanagariLang) {
@@ -734,6 +763,7 @@ export function speakWithBrowserFallback(
   callbacks?: {
     voiceStyle?: VoiceStylePref;
     onStart?: () => void;
+    onChunkStart?: (chunkIndex: number) => void;
     onEnd?: () => void;
     onError?: () => void;
   }
@@ -749,7 +779,7 @@ export function speakWithBrowserFallback(
   try {
     stopAllVoicePlayback();
     const myToken = ++activeSpeechToken;
-    const chunks = splitSpeechChunks(clean.slice(0, 1400));
+    const chunks = splitSpeechChunks(clean.slice(0, 24000));
     const matchedVoice = pickBestSpeechVoice(lang, clean, voiceStyle);
     const hasDevanagari = /[\u0900-\u097F]/.test(clean);
     const utteranceLang =
@@ -775,12 +805,13 @@ export function speakWithBrowserFallback(
         return;
       }
 
-      const chunkText = chunks[idx++];
+      const currentChunkIdx = idx++;
+      const chunkText = chunks[currentChunkIdx];
       const utterance = new SpeechSynthesisUtterance(chunkText);
       utterance.lang = utteranceLang;
 
       // Keep locked consistent deep male documentary voice & live speed across every chunk
-      utterance.pitch = isActuallyMale ? 0.90 : 0.80;
+      utterance.pitch = isActuallyMale ? 0.88 : 0.65;
       const baseRate = clampVoiceRate(getStoredVoiceRate());
       utterance.rate = Math.max(0.75, Math.min(1.45, baseRate));
 
@@ -797,6 +828,7 @@ export function speakWithBrowserFallback(
           started = true;
           callbacks?.onStart?.();
         }
+        callbacks?.onChunkStart?.(currentChunkIdx);
       };
       utterance.onend = () => {
         if (chunkFinished || myToken !== activeSpeechToken) return;

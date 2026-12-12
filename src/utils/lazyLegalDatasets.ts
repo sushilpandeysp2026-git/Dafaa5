@@ -10,10 +10,16 @@ export interface VerifiedSummaryRepairsBundle {
   dafaSummaries: StoredDafaSummaryRecord[];
 }
 
-const ALL_ROWS_IDB_KEY = 'legal_all_rows_v4';
+const ALL_ROWS_IDB_KEY = 'legal_all_rows_v5';
 let allRowsPromise: Promise<LegalRow[]> | null = null;
 let verifiedRepairsPromise: Promise<VerifiedSummaryRepairsBundle> | null = null;
 
+/**
+ * Loads the legal rows catalog with minimal main-thread blocking:
+ * 1. Singleton IndexedDB cache (< 15ms on repeat visits)
+ * 2. Static gzipped CDN JSON (/data/all_rows.json) via native Response.json()
+ * 3. Fallback dynamic module import if static JSON is absent
+ */
 export function loadAllRowsData(): Promise<LegalRow[]> {
   if (!allRowsPromise) {
     allRowsPromise = (async () => {
@@ -28,7 +34,30 @@ export function loadAllRowsData(): Promise<LegalRow[]> {
           return cached.records;
         }
       } catch {
-        // fallback to network/chunk import
+        // fallback to static CDN JSON
+      }
+
+      if (typeof window !== 'undefined' && typeof fetch === 'function') {
+        try {
+          const res = await fetch('/data/all_rows.json', {
+            headers: { Accept: 'application/json' },
+          });
+          if (res.ok) {
+            const ct = res.headers.get('content-type') || '';
+            if (ct.includes('application/json') || ct.includes('text/plain')) {
+              const rows = (await res.json()) as LegalRow[];
+              if (Array.isArray(rows) && rows.length > 0) {
+                void idbSet<CachedCollectionPayload<LegalRow>>(ALL_ROWS_IDB_KEY, {
+                  records: rows,
+                  fetchedAt: Date.now(),
+                }).catch(() => {});
+                return rows;
+              }
+            }
+          }
+        } catch {
+          // fallback to dynamic chunk import
+        }
       }
 
       const mod = await import('../data/all_rows.json');

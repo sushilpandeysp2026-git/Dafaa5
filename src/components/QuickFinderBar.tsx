@@ -21,6 +21,9 @@ import {
   Book,
   ClipboardList,
   FileSearch,
+  KeyRound,
+  Loader2,
+  Trash2,
 } from 'lucide-react';
 import type {
   DocumentSummary,
@@ -72,6 +75,7 @@ import { safeFetchJson } from '../utils/safeFetchJson';
 import { getFirebaseAuthHeaders, useUserGeminiKeySession } from '../utils/userGeminiKeySession';
 
 interface QuickFinderBarProps {
+  isAdminOrOwner?: boolean;
   allRows: LegalRow[];
   documents?: DocumentSummary[];
   cachedDafaMap: Map<string, StoredDafaSummaryRecord>;
@@ -113,6 +117,7 @@ const QUICK_EXAMPLES = [
 ];
 
 export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
+  isAdminOrOwner = false,
   allRows,
   documents,
   cachedDafaMap,
@@ -130,15 +135,23 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
   const {
     currentUser,
     isSignedIn,
+    hasPersonalKey,
     userApiKey,
+    keyHint,
+    keyStatus,
     verifiedMeta,
-    signInWithGoogle,
+    savePersonalApiKey,
+    clearPersonalApiKey,
   } = useUserGeminiKeySession();
+  const canUseGeminiAi = Boolean(isAdminOrOwner || hasPersonalKey);
 
   // Search state (typing updates draft query only; filtering executes on Enter / खोज्नुहोस् / Clear / Voice)
   const [query, setQuery] = useState('');
   const [submittedQuery, setSubmittedQuery] = useState('');
   const [useGoogleSearch, setUseGoogleSearch] = useState(false);
+  const [showKeyBox, setShowKeyBox] = useState(false);
+  const [keyInput, setKeyInput] = useState('');
+  const [keyMsg, setKeyMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [kindFilter, setKindFilter] = useState<'all' | 'dafa' | 'anusuchi' | 'sabdartha'>('all');
   const [speakingSabdakoshId, setSpeakingSabdakoshId] = useState<string | null>(null);
   const [limit, setLimit] = useState(12);
@@ -151,17 +164,21 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
 
   const [sabdakoshSourceFilter, setSabdakoshSourceFilter] = useState<'all' | 'bhumi' | 'brihat'>('all');
 
+  const sabdakoshScopedEntries = useMemo(() => {
+    if (kindFilter !== 'sabdartha') return [];
+    return sabdakoshSourceFilter === 'bhumi'
+      ? sabdakoshEntries.filter(e => !String(e.id || '').startsWith('bhs_'))
+      : sabdakoshSourceFilter === 'brihat'
+      ? sabdakoshEntries.filter(e => String(e.id || '').startsWith('bhs_'))
+      : sabdakoshEntries;
+  }, [sabdakoshEntries, kindFilter, sabdakoshSourceFilter]);
+
   const sabdakoshMatches: SabdakoshMatchResult[] = useMemo(() => {
     if (kindFilter !== 'sabdartha') return [];
-    const raw = query.trim();
-    const filteredEntries =
-      sabdakoshSourceFilter === 'bhumi'
-        ? sabdakoshEntries.filter(e => !String(e.id || '').startsWith('bhs_'))
-        : sabdakoshSourceFilter === 'brihat'
-        ? sabdakoshEntries.filter(e => String(e.id || '').startsWith('bhs_'))
-        : sabdakoshEntries;
-    return searchSabdakosh(filteredEntries, raw);
-  }, [sabdakoshEntries, query, kindFilter, sabdakoshSourceFilter]);
+    const raw = submittedQuery.trim();
+    if (!raw) return [];
+    return searchSabdakosh(sabdakoshScopedEntries, raw);
+  }, [sabdakoshScopedEntries, submittedQuery, kindFilter]);
 
   React.useEffect(() => {
     if (externalVoiceQuery?.text) {
@@ -269,10 +286,22 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
     [searchResult.matches, limit]
   );
 
-  const runAiSmartSearch = async (overrideQuery?: string, overrideGoogle?: boolean) => {
+  const runAiSmartSearch = async (overrideQuery?: string, overrideGoogle?: boolean, forceHasKey = false) => {
     const activeQuery = (overrideQuery ?? query).trim();
     const activeGoogle = overrideGoogle ?? useGoogleSearch;
     if (!activeQuery) return;
+
+    if (!canUseGeminiAi && !forceHasKey) {
+      setAiResult(null);
+      if (activeGoogle) {
+        setShowKeyBox(true);
+        setAiError('बाह्य इन्टरनेट खोजका लागि कृपया तल आफ्नो व्यक्तिगत Gemini API Key राख्नुहोस्।');
+      } else {
+        // Local PDF/Dafa/Summary search runs cleanly with zero Gemini API calls
+        setAiError('');
+      }
+      return;
+    }
 
     const requestSignature = `${activeQuery}::${activeGoogle ? 'G' : 'PDF'}`;
     if (requestSignature === lastAiQueryKey && aiResult && !aiError) {
@@ -359,8 +388,13 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
 
   const handleSelectKindFilter = (nextFilter: 'all' | 'dafa' | 'anusuchi' | 'sabdartha') => {
     if (nextFilter === 'sabdartha') {
+      stopSabdakoshSpeech();
+      setSpeakingSabdakoshId(null);
       setKindFilter('sabdartha');
+      setSubmittedQuery('');
+      setAiResult(null);
       setAiError('');
+      setLastAiQueryKey('');
       return;
     }
     if (kindFilter === 'sabdartha') {
@@ -378,7 +412,7 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
     e.preventDefault();
     const trimmed = query.trim();
     if (kindFilter === 'sabdartha') {
-      setSubmittedQuery('');
+      setSubmittedQuery(trimmed);
       setAiResult(null);
       setAiError('');
       return;
@@ -405,17 +439,20 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
       {/* Row 1: Clean Search Scope Status + Font Controls (Single Sign-In lives in Navbar) */}
       <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100">
         <div className="flex flex-wrap items-center gap-2 text-xs min-w-0">
-          {!isSignedIn ? (
-            <span className="inline-flex items-center gap-1.5 text-slate-600 font-medium">
-              <Search className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
-              <span>दफा, शीर्षक, दफा/उपदफा सारांश र PDF सारांश भित्र स्मार्ट खोज</span>
-            </span>
-          ) : (
+          {canUseGeminiAi ? (
             <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-bold">
               <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
               <span>
-                {currentUser?.email ? `${currentUser.email} · ` : ''}Google खाता · AI खोज सक्रिय
+                {currentUser?.email ? `${currentUser.email} · ` : ''}
+                {isAdminOrOwner
+                  ? 'Owner AI खोज सक्रिय'
+                  : `व्यक्तिगत Gemini Key सक्रिय (${keyHint || 'सक्रिय'})`}
               </span>
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 text-slate-600 font-medium">
+              <Search className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+              <span>दफा, शीर्षक, दफा/उपदफा सारांश र PDF सारांश भित्र निःशुल्क खोज (बाह्य इन्टरनेटका लागि Key राख्नुहोस्)</span>
             </span>
           )}
         </div>
@@ -446,7 +483,11 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
                 setLastAiQueryKey('');
               }
             }}
-            placeholder="कुनै पनि विवरण खोज्नुहोस् (टाइप गरी Enter वा खोज्नुहोस् थिच्नुहोस्)..."
+            placeholder={
+              kindFilter === 'sabdartha'
+                ? "शब्दार्थ खोज्न नेपाली वा Phonetic English (जस्तै: malpot, adhikar, नापी) टाइप गरी खोज्नुहोस् थिच्नुहोस्..."
+                : "कुनै पनि विवरण खोज्नुहोस् (टाइप गरी Enter वा खोज्नुहोस् थिच्नुहोस्)..."
+            }
             className="w-full pl-9 pr-9 py-2 text-xs sm:text-sm rounded-lg border border-slate-300 bg-slate-50/70 focus:bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20"
           />
           {(hasQuery || hasSubmittedQuery) && (
@@ -481,8 +522,16 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
               type="checkbox"
               checked={useGoogleSearch}
               onChange={e => {
-                setUseGoogleSearch(e.target.checked);
+                const checked = e.target.checked;
+                setUseGoogleSearch(checked);
                 setAiError('');
+                if (checked && !canUseGeminiAi) {
+                  setShowKeyBox(true);
+                  setKeyMsg({
+                    type: 'err',
+                    text: 'बाह्य इन्टरनेट खोज चलाउन कृपया आफ्नो व्यक्तिगत Gemini API Key राख्नुहोस्।',
+                  });
+                }
               }}
               className="w-3.5 h-3.5 rounded text-emerald-600 focus:ring-emerald-500 cursor-pointer"
             />
@@ -550,6 +599,96 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
         </div>
       </form>
 
+      {/* Inline Personal Gemini API Key Box when बाह्य इन्टरनेट is ticked */}
+      {!isAdminOrOwner && (showKeyBox || (useGoogleSearch && !hasPersonalKey)) && (
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 p-3 space-y-2 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 font-bold text-emerald-950">
+              <KeyRound className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+              <span>बाह्य इन्टरनेट (Google Search) खोजका लागि आफ्नै Gemini API Key राख्नुहोस्</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <a
+                href="https://aistudio.google.com/api-keys"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 text-[11px] font-bold text-indigo-700 hover:underline"
+              >
+                <span>निःशुल्क Key लिनुहोस्</span>
+                <ExternalLink className="w-3 h-3" />
+              </a>
+              <button
+                type="button"
+                onClick={() => setShowKeyBox(false)}
+                className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                title="लुकाउनुहोस्"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+            <input
+              type="password"
+              value={keyInput}
+              onChange={e => setKeyInput(e.target.value)}
+              placeholder="आफ्नो Gemini API Key (AIza...) यहाँ Paste गर्नुहोस्"
+              className="flex-1 px-3 py-1.5 rounded-lg border border-emerald-300 bg-white text-slate-900 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-emerald-500"
+            />
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={keyStatus === 'checking' || !keyInput.trim()}
+                onClick={async () => {
+                  setKeyMsg(null);
+                  const res = await savePersonalApiKey(keyInput);
+                  if (res.ok) {
+                    setKeyInput('');
+                    setKeyMsg({ type: 'ok', text: res.message });
+                    setAiError('');
+                    setShowKeyBox(false);
+                    if (query.trim()) {
+                      setSubmittedQuery(query.trim());
+                      void runAiSmartSearch(query.trim(), useGoogleSearch, true);
+                    }
+                  } else {
+                    setKeyMsg({ type: 'err', text: res.message });
+                  }
+                }}
+                className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-300 text-white font-bold text-xs cursor-pointer shrink-0"
+              >
+                {keyStatus === 'checking' && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>सेभ गरी खोज्नुहोस्</span>
+              </button>
+              {hasPersonalKey && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await clearPersonalApiKey();
+                    setKeyMsg({ type: 'ok', text: 'व्यक्तिगत Key हटाइयो।' });
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-rose-200 text-rose-700 hover:bg-rose-50 font-semibold text-xs cursor-pointer shrink-0"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>हटाउनुहोस्</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {keyMsg && (
+            <div
+              className={`text-[11px] font-semibold ${
+                keyMsg.type === 'ok' ? 'text-emerald-800' : 'text-rose-700'
+              }`}
+            >
+              {keyMsg.text}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Subtle Quick Examples when idle */}
       {kindFilter !== 'sabdartha' && !hasSubmittedQuery && (
         <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
@@ -600,14 +739,14 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
             <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
             <span>{aiError}</span>
           </div>
-          {!isSignedIn && (
+          {!canUseGeminiAi && !isAdminOrOwner && (
             <button
               type="button"
-              onClick={() => void signInWithGoogle()}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold shrink-0 cursor-pointer"
+              onClick={() => setShowKeyBox(true)}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white text-[11px] font-bold shrink-0 cursor-pointer"
             >
-              <LogIn className="w-3 h-3 text-emerald-400" />
-              <span>Sign-In</span>
+              <KeyRound className="w-3 h-3" />
+              <span>Gemini Key राख्नुहोस्</span>
             </button>
           )}
         </div>
@@ -619,7 +758,7 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
           <RefreshCw className="w-4 h-4 animate-spin text-indigo-600 shrink-0" />
           <span>
             {useGoogleSearch
-              ? 'Google खाताको Gemini बाट स्थानीय PDF र बाह्य इन्टरनेट दुवैमा खोजिँदैछ...'
+              ? 'व्यक्तिगत Gemini Key बाट स्थानीय PDF र बाह्य इन्टरनेट दुवैमा खोजिँदैछ...'
               : 'स्थानीय PDF संरचना र पृष्ठ पाठ भित्रबाट मात्र पुष्टि गरिँदैछ...'}
           </span>
         </div>
@@ -811,15 +950,24 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
         </div>
       )}
 
-      {/* Matching शब्दार्थ / शब्दकोश Cards (strictly only when शब्दार्थ tab is clicked) */}
+      {/* Matching शब्दार्थ / शब्दकोश Cards (shown only after typing and pressing खोज्नुहोस्) */}
       {kindFilter === 'sabdartha' && (
         <div className="pt-2 border-t border-amber-200/80 space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex items-center gap-2 font-bold text-amber-950 flex-wrap">
               <Book className="w-4 h-4 text-amber-600 shrink-0" />
               <span>
-                नेपाली बृहत् तथा भूमि शब्दकोश:{' '}
-                <strong className="text-amber-800">{toDevaDigits(sabdakoshMatches.length)}</strong> शब्द
+                {hasSubmittedQuery ? (
+                  <>
+                    “{submittedQuery.trim()}” शब्दार्थ नतिजा:{' '}
+                    <strong className="text-amber-800">{toDevaDigits(sabdakoshMatches.length)}</strong> शब्द
+                  </>
+                ) : (
+                  <>
+                    नेपाली बृहत् तथा भूमि शब्दकोश:{' '}
+                    <strong className="text-amber-800">{toDevaDigits(sabdakoshScopedEntries.length)}</strong> शब्द उपलब्ध
+                  </>
+                )}
               </span>
               <div className="inline-flex items-center bg-amber-100/70 p-0.5 rounded-lg border border-amber-200 text-[11px]">
                 <button
@@ -866,7 +1014,31 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
             </button>
           </div>
 
-          {sabdakoshMatches.length > 0 && (
+          {!hasSubmittedQuery && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50/60 p-3.5 text-xs text-amber-950 space-y-2">
+              <div className="font-semibold">
+                नेपाली वा Phonetic English शब्द टाइप गरी माथिको <strong>“खोज्नुहोस्”</strong> (वा Enter) थिच्नुहोस्।
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span className="text-amber-800 font-semibold">उदाहरण खोज:</span>
+                {['malpot', 'jagga', 'adhikar', 'नापी', 'हदबन्दी'].map(ex => (
+                  <button
+                    key={ex}
+                    type="button"
+                    onClick={() => {
+                      setQuery(ex);
+                      setSubmittedQuery(ex);
+                    }}
+                    className="px-2 py-0.5 rounded-md bg-white hover:bg-amber-100 text-amber-900 border border-amber-200 font-medium cursor-pointer"
+                  >
+                    {ex}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {hasSubmittedQuery && sabdakoshMatches.length > 0 && (
           <div className="grid grid-cols-1 gap-2.5 max-h-[420px] overflow-y-auto pr-1">
             {sabdakoshMatches.slice(0, 40).map(({ entry, matchType }) => {
               const isSpeaking = speakingSabdakoshId === entry.id;
@@ -885,7 +1057,7 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
                         <span className="px-2 py-0.5 rounded-md text-[11px] font-extrabold bg-amber-200 text-amber-950 border border-amber-300">
                           शब्दार्थ
                         </span>
-                        {matchType === 'exact' && query.trim().length > 0 && (
+                        {matchType === 'exact' && submittedQuery.trim().length > 0 && (
                           <span className="px-2 py-0.5 rounded-md text-[10px] font-extrabold bg-emerald-600 text-white">
                             सटीक अर्थ (Exact)
                           </span>
@@ -990,9 +1162,9 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
             })}
           </div>
           )}
-          {sabdakoshMatches.length === 0 && (
+          {hasSubmittedQuery && sabdakoshMatches.length === 0 && (
             <div className="rounded-lg bg-amber-50 border border-amber-200 p-4 text-center text-xs text-amber-900">
-              “{query.trim() || 'शब्द'}” शब्दकोशमा फेला परेन। कृपया हिज्जे जाँच्नुहोस् वा अर्को शब्द टाइप गर्नुहोस्।
+              “{submittedQuery.trim()}” शब्दकोशमा फेला परेन। कृपया हिज्जे जाँच्नुहोस् वा अर्को नेपाली वा Phonetic English शब्द टाइप गरी खोज्नुहोस्।
             </div>
           )}
         </div>
@@ -1022,7 +1194,7 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
               </span>
             </div>
             <span className="text-[11px] text-slate-500">
-              {isSignedIn
+              {canUseGeminiAi
                 ? useGoogleSearch
                   ? 'विस्तृत उत्तरका लागि "खोज्नुहोस्" थिच्नुहोस् (PDF + बाह्य इन्टरनेट)'
                   : 'विस्तृत उत्तरका लागि "खोज्नुहोस्" थिच्नुहोस् (PDF मात्र)'

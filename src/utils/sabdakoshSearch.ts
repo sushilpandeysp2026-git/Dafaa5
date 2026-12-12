@@ -1,7 +1,17 @@
 import type { SabdakoshEntry } from '../types.js';
+import { safeFetchJson } from './safeFetchJson.js';
 import {
+  canonicalizeRomanToken,
+  consonantSkeleton,
+  transliterateDevaWordPair,
+} from './legalSearch.js';
+import {
+  getCachedClientTtsAudio,
+  playTtsWavBase64,
+  setCachedClientTtsAudio,
   speakWithBrowserFallback,
   stopAllVoicePlayback,
+  unlockVoiceAudioPlayback,
 } from './voiceAudioPlayer.js';
 
 export const BRIHAT_SABDAKOSH_CATEGORY = 'नेपाली बृहत् शब्दकोश (प्रज्ञा-प्रतिष्ठान)';
@@ -145,6 +155,111 @@ interface PreindexedSabdakoshItem {
 
 const sabdakoshIndexCache = new WeakMap<SabdakoshEntry[], PreindexedSabdakoshItem[]>();
 
+function normalizeLatinText(raw: string): string {
+  if (!raw) return '';
+  return normalizeText(
+    raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+  );
+}
+
+interface PhoneticHeadEntry {
+  heads: string[];
+  skels: string[];
+}
+
+const sabdakoshPhoneticHeadsCache = new WeakMap<SabdakoshEntry[], PhoneticHeadEntry[]>();
+
+function getPreindexedPhoneticHeads(
+  entries: SabdakoshEntry[],
+  indexed: PreindexedSabdakoshItem[]
+): PhoneticHeadEntry[] {
+  const cached = sabdakoshPhoneticHeadsCache.get(entries);
+  if (cached && cached.length === indexed.length) return cached;
+
+  const out: PhoneticHeadEntry[] = new Array(indexed.length);
+  for (let i = 0; i < indexed.length; i++) {
+    const item = indexed[i];
+    const headSet = new Set<string>();
+    const skelSet = new Set<string>();
+
+    if (item.roman) {
+      for (const rt of item.roman.split(' ')) {
+        if (!rt) continue;
+        const c = canonicalizeRomanToken(rt);
+        if (c) {
+          headSet.add(c);
+          if (c.length >= 5) skelSet.add(consonantSkeleton(c));
+        }
+      }
+      const joinedRoman = canonicalizeRomanToken(item.roman.replace(/\s+/g, ''));
+      if (joinedRoman) headSet.add(joinedRoman);
+    }
+
+    for (let vi = 0; vi < item.variantPairs.length; vi++) {
+      const vNorm = item.variantPairs[vi].norm;
+      if (!vNorm) continue;
+      if (/[\u0900-\u097f]/.test(vNorm)) {
+        const words = vpWordsOrSingle(vNorm);
+        let joinedFull = '';
+        let joinedSchwa = '';
+        for (let wi = 0; wi < words.length; wi++) {
+          const w = words[wi];
+          if (!w) continue;
+          const [full, schwa] = transliterateDevaWordPair(w);
+          if (full) {
+            headSet.add(full);
+            if (full.length >= 5) skelSet.add(consonantSkeleton(full));
+            joinedFull += full;
+          }
+          if (schwa) {
+            headSet.add(schwa);
+            if (schwa.length >= 5) skelSet.add(consonantSkeleton(schwa));
+            joinedSchwa += schwa;
+          }
+        }
+        if (words.length > 1) {
+          if (joinedFull) {
+            headSet.add(joinedFull);
+            if (joinedFull.length >= 5) skelSet.add(consonantSkeleton(joinedFull));
+          }
+          if (joinedSchwa && joinedSchwa !== joinedFull) {
+            headSet.add(joinedSchwa);
+            if (joinedSchwa.length >= 5) skelSet.add(consonantSkeleton(joinedSchwa));
+          }
+        }
+      } else {
+        const c = canonicalizeRomanToken(vNorm);
+        if (c) {
+          headSet.add(c);
+          if (c.length >= 5) skelSet.add(consonantSkeleton(c));
+        }
+      }
+    }
+
+    out[i] = {
+      heads: Array.from(headSet),
+      skels: Array.from(skelSet),
+    };
+  }
+  sabdakoshPhoneticHeadsCache.set(entries, out);
+  return out;
+}
+
+function vpWordsOrSingle(norm: string): string[] {
+  return norm.includes(' ') ? norm.split(' ') : [norm];
+}
+
+function expandAsciiQueryVariants(token: string): string[] {
+  const out = new Set<string>();
+  const base = canonicalizeRomanToken(token);
+  if (base) out.add(base);
+  if (/ksh|chh/i.test(token)) {
+    const kshCanon = canonicalizeRomanToken(token.replace(/ksh/gi, 'ks').replace(/chh/gi, 'ks'));
+    if (kshCanon) out.add(kshCanon);
+  }
+  return Array.from(out);
+}
+
 function getPreindexedSabdakosh(entries: SabdakoshEntry[]): PreindexedSabdakoshItem[] {
   const cached = sabdakoshIndexCache.get(entries);
   if (cached && cached.length === entries.length) return cached;
@@ -169,7 +284,7 @@ function getPreindexedSabdakosh(entries: SabdakoshEntry[]): PreindexedSabdakoshI
     }
     const wordNorm = variantPairs[0]?.norm || normalizeText(word, true);
     const wordFold = variantPairs[0]?.fold || foldFromNormalized(wordNorm);
-    const english = entry.englishTerm ? normalizeText(entry.englishTerm, true) : '';
+    const english = entry.englishTerm ? normalizeLatinText(entry.englishTerm) : '';
     const engTerms = english
       ? english
           .split(/[,;]+/)
@@ -183,7 +298,7 @@ function getPreindexedSabdakosh(entries: SabdakoshEntry[]): PreindexedSabdakoshI
       variantPairs,
       wordNorm,
       wordFold,
-      roman: entry.romanized ? normalizeText(entry.romanized, true) : '',
+      roman: entry.romanized ? normalizeLatinText(entry.romanized) : '',
       english,
       engTerms,
       meaning,
@@ -211,18 +326,33 @@ export function searchSabdakosh(
 ): SabdakoshMatchResult[] {
   const cleanedRaw = cleanDictionaryQuery(rawQuery);
   if (!cleanedRaw) {
-    return entries.map(entry => ({ entry, score: 10, matchType: 'exact' as const }));
+    return [];
   }
 
-  const queryNorm = normalizeText(cleanedRaw);
+  const queryNorm = normalizeLatinText(cleanedRaw);
   if (!queryNorm) {
-    return entries.map(entry => ({ entry, score: 10, matchType: 'exact' as const }));
+    return [];
   }
   const queryFold = foldFromNormalized(queryNorm);
   const queryTokens = queryNorm.split(' ').filter(t => t.length > 0);
   const queryFoldTokens = queryTokens.map(t => foldFromNormalized(t));
 
+  const asciiTokens = queryTokens.filter(t => /[a-z]/i.test(t));
+  const hasAsciiQuery = asciiTokens.length > 0;
+  const asciiVariants = hasAsciiQuery
+    ? asciiTokens.map(t => ({
+        raw: t,
+        canons: expandAsciiQueryVariants(t),
+        skel: consonantSkeleton(canonicalizeRomanToken(t)),
+      }))
+    : [];
+  const joinedAsciiCanon =
+    hasAsciiQuery && asciiTokens.length > 1
+      ? canonicalizeRomanToken(asciiTokens.join(''))
+      : '';
+
   const indexed = getPreindexedSabdakosh(entries);
+  const phoneticHeads = hasAsciiQuery ? getPreindexedPhoneticHeads(entries, indexed) : null;
   const scored: SabdakoshMatchResult[] = [];
 
   for (let idx = 0; idx < indexed.length; idx++) {
@@ -308,6 +438,60 @@ export function searchSabdakosh(
       if (matchType === 'meaning') matchType = 'roman_english';
     }
 
+    // 2b. Universal Phonetic Roman-English -> Devanagari Headword matching (covers all 123,363+ words)
+    if (phoneticHeads) {
+      const ph = phoneticHeads[idx];
+      let bestPhScore = 0;
+      let phExact = false;
+
+      if (joinedAsciiCanon && ph.heads.includes(joinedAsciiCanon)) {
+        bestPhScore = 2150;
+        phExact = true;
+      }
+
+      if (!phExact && asciiVariants.length > 0) {
+        let matchedAsciiTokens = 0;
+        for (let ai = 0; ai < asciiVariants.length; ai++) {
+          const av = asciiVariants[ai];
+          let tokBest = 0;
+          for (let ci = 0; ci < av.canons.length; ci++) {
+            const qtCanon = av.canons[ci];
+            if (!qtCanon) continue;
+            if (ph.heads.includes(qtCanon)) {
+              tokBest = Math.max(tokBest, asciiVariants.length === 1 ? 2100 : 1200);
+              if (asciiVariants.length === 1) phExact = true;
+            } else if (qtCanon.length >= 2) {
+              for (let hi = 0; hi < ph.heads.length; hi++) {
+                const rh = ph.heads[hi];
+                if (rh.startsWith(qtCanon)) {
+                  const s = 1020 - Math.min(220, Math.max(0, rh.length - qtCanon.length) * 6);
+                  tokBest = Math.max(tokBest, s);
+                } else if (qtCanon.length >= 4 && rh.includes(qtCanon)) {
+                  tokBest = Math.max(tokBest, 660);
+                }
+              }
+            }
+            if (tokBest === 0 && qtCanon.length >= 5 && av.skel && ph.skels.includes(av.skel)) {
+              tokBest = Math.max(tokBest, 1180);
+            }
+          }
+          if (tokBest > 0) {
+            matchedAsciiTokens++;
+            bestPhScore += tokBest;
+          }
+        }
+        if (asciiVariants.length > 1 && matchedAsciiTokens === asciiVariants.length) {
+          bestPhScore += 450;
+        }
+      }
+
+      if (bestPhScore > 0) {
+        score += bestPhScore;
+        if (phExact) matchType = 'exact';
+        else if (matchType === 'meaning') matchType = 'roman_english';
+      }
+    }
+
     // 3. Multi-token / meaning matches
     let matchedTokenCount = 0;
     for (let i = 0; i < queryTokens.length; i++) {
@@ -372,12 +556,14 @@ export function searchSabdakosh(
 
 let activeSpeakingEntryId: string | null = null;
 let activeSpeakerCallbacks: { onEnd?: () => void } | null = null;
+let sabdakoshSpeechToken = 0;
 
 export function isSabdakoshEntrySpeaking(id: string): boolean {
   return activeSpeakingEntryId === id;
 }
 
 export function stopSabdakoshSpeech(): void {
+  sabdakoshSpeechToken += 1;
   activeSpeakingEntryId = null;
   if (activeSpeakerCallbacks?.onEnd) {
     try {
@@ -399,6 +585,7 @@ export function speakSabdakoshEntry(
   }
 ): boolean {
   stopSabdakoshSpeech();
+  unlockVoiceAudioPlayback();
 
   const cbObj =
     typeof callbacks === 'function'
@@ -408,31 +595,74 @@ export function speakSabdakoshEntry(
   const word = (entry.word || '').trim();
   const meaning = (entry.meaningNepali || '').trim();
   const eng = entry.englishTerm ? ` (${entry.englishTerm})` : '';
-  const spokenText = `${word}${eng}। ${meaning}`;
-
-  activeSpeakingEntryId = entry.id;
-  activeSpeakerCallbacks = cbObj;
-
-  cbObj.onStart?.();
-
-  const success = speakWithBrowserFallback(spokenText, 'ne', {
-    onEnd: () => {
-      activeSpeakingEntryId = null;
-      activeSpeakerCallbacks = null;
-      cbObj.onEnd?.();
-    },
-    onError: () => {
-      activeSpeakingEntryId = null;
-      activeSpeakerCallbacks = null;
-      cbObj.onError?.();
-    },
-  });
-
-  if (!success) {
-    activeSpeakingEntryId = null;
-    activeSpeakerCallbacks = null;
+  const spokenText = `${word}${eng}। ${meaning}`.trim().slice(0, 1200);
+  if (!spokenText) {
     cbObj.onError?.();
+    return false;
   }
 
-  return success;
+  const myToken = ++sabdakoshSpeechToken;
+  activeSpeakingEntryId = entry.id;
+  activeSpeakerCallbacks = cbObj;
+  cbObj.onStart?.();
+
+  const clearIfActive = (kind: 'end' | 'error') => {
+    if (myToken !== sabdakoshSpeechToken) return;
+    activeSpeakingEntryId = null;
+    activeSpeakerCallbacks = null;
+    if (kind === 'end') cbObj.onEnd?.();
+    else cbObj.onError?.();
+  };
+
+  const fallbackOffline = () => {
+    if (myToken !== sabdakoshSpeechToken) return;
+    const ok = speakWithBrowserFallback(spokenText, 'ne', {
+      voiceStyle: 'nepali_documentary',
+      onEnd: () => clearIfActive('end'),
+      onError: () => clearIfActive('error'),
+    });
+    if (!ok) clearIfActive('error');
+  };
+
+  const cacheKey = `FREE_SAGAR::ne::${spokenText}`;
+  const cachedAudio = getCachedClientTtsAudio(cacheKey);
+  if (cachedAudio) {
+    void playTtsWavBase64(cachedAudio, {
+      mimeType: 'audio/mpeg',
+      voiceStyle: 'nepali_documentary',
+      onEnd: () => clearIfActive('end'),
+      onError: () => fallbackOffline(),
+    });
+    return true;
+  }
+
+  void (async () => {
+    try {
+      const resp = await safeFetchJson('/api/free-tts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: spokenText, language: 'ne' }),
+      });
+      if (myToken !== sabdakoshSpeechToken) return;
+      if (resp.ok && resp.data?.success && resp.data?.audioBase64) {
+        const b64 = String(resp.data.audioBase64);
+        setCachedClientTtsAudio(cacheKey, b64);
+        const outcome = await playTtsWavBase64(b64, {
+          mimeType: resp.data.mimeType || 'audio/mpeg',
+          voiceStyle: 'nepali_documentary',
+          onEnd: () => clearIfActive('end'),
+          onError: () => fallbackOffline(),
+        });
+        if (outcome === 'failed' || outcome === 'blocked') {
+          fallbackOffline();
+        }
+        return;
+      }
+      fallbackOffline();
+    } catch {
+      fallbackOffline();
+    }
+  })();
+
+  return true;
 }

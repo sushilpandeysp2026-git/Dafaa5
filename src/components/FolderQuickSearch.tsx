@@ -16,7 +16,9 @@ import {
   AlertCircle,
   ExternalLink,
   ArrowRight,
-  LogIn,
+  KeyRound,
+  Loader2,
+  Trash2,
 } from 'lucide-react';
 import type {
   DocumentSummary,
@@ -66,6 +68,7 @@ import { safeFetchJson } from '../utils/safeFetchJson';
 import { getFirebaseAuthHeaders, useUserGeminiKeySession } from '../utils/userGeminiKeySession';
 
 interface FolderQuickSearchProps {
+  isAdminOrOwner?: boolean;
   folderId: string;
   folderName: string;
   themeColor: ThemeColor;
@@ -223,6 +226,7 @@ const FOLDER_QUICK_EXAMPLES: Record<string, string[]> = {
 };
 
 export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
+  isAdminOrOwner = false,
   folderId,
   folderName,
   themeColor,
@@ -239,17 +243,23 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
 }) => {
   const s = SEARCH_THEME_STYLES[themeColor];
   const {
-    isSignedIn,
+    hasPersonalKey,
     userApiKey,
+    keyStatus,
     verifiedMeta,
-    signInWithGoogle,
+    savePersonalApiKey,
+    clearPersonalApiKey,
   } = useUserGeminiKeySession();
+  const canUseGeminiAi = Boolean(isAdminOrOwner || hasPersonalKey);
 
   const [query, setQuery] = useState('');
   const [submittedQuery, setSubmittedQuery] = useState('');
   const [kindFilter, setKindFilter] = useState<'all' | 'dafa' | 'anusuchi' | 'sabdartha'>('all');
   const [speakingSabdakoshId, setSpeakingSabdakoshId] = useState<string | null>(null);
   const [useExternalInternet, setUseExternalInternet] = useState(false);
+  const [showKeyBox, setShowKeyBox] = useState(false);
+  const [keyInput, setKeyInput] = useState('');
+  const [keyMsg, setKeyMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [limit, setLimit] = useState(8);
 
   const [aiLoading, setAiLoading] = useState(false);
@@ -265,17 +275,21 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
 
   const [sabdakoshSourceFilter, setSabdakoshSourceFilter] = useState<'all' | 'bhumi' | 'brihat'>('all');
 
+  const sabdakoshScopedEntries = useMemo(() => {
+    if (kindFilter !== 'sabdartha') return [];
+    return sabdakoshSourceFilter === 'bhumi'
+      ? sabdakoshEntries.filter(e => !String(e.id || '').startsWith('bhs_'))
+      : sabdakoshSourceFilter === 'brihat'
+      ? sabdakoshEntries.filter(e => String(e.id || '').startsWith('bhs_'))
+      : sabdakoshEntries;
+  }, [sabdakoshEntries, kindFilter, sabdakoshSourceFilter]);
+
   const sabdakoshMatches: SabdakoshMatchResult[] = useMemo(() => {
     if (kindFilter !== 'sabdartha') return [];
-    const raw = query.trim();
-    const filteredEntries =
-      sabdakoshSourceFilter === 'bhumi'
-        ? sabdakoshEntries.filter(e => !String(e.id || '').startsWith('bhs_'))
-        : sabdakoshSourceFilter === 'brihat'
-        ? sabdakoshEntries.filter(e => String(e.id || '').startsWith('bhs_'))
-        : sabdakoshEntries;
-    return searchSabdakosh(filteredEntries, raw);
-  }, [sabdakoshEntries, query, kindFilter, sabdakoshSourceFilter]);
+    const raw = submittedQuery.trim();
+    if (!raw) return [];
+    return searchSabdakosh(sabdakoshScopedEntries, raw);
+  }, [sabdakoshScopedEntries, submittedQuery, kindFilter]);
 
   const placeholder =
     FOLDER_PLACEHOLDER_EXAMPLES[folderId] ||
@@ -393,15 +407,16 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
     [searchResult.matches, limit]
   );
 
-  const runFolderAiSearch = async (overrideQuery?: string, overrideGoogle?: boolean) => {
+  const runFolderAiSearch = async (overrideQuery?: string, overrideGoogle?: boolean, forceHasKey = false) => {
     const activeQuery = (overrideQuery ?? query).trim();
     const activeGoogle = overrideGoogle ?? useExternalInternet;
     if (!activeQuery) return;
 
-    if (!isSignedIn) {
+    if (!canUseGeminiAi && !forceHasKey) {
       setAiResult(null);
       if (activeGoogle) {
-        setAiError('PDF + बाह्य इन्टरनेट खोज्न पहिले Google बाट Sign-In गर्नुहोस्।');
+        setShowKeyBox(true);
+        setAiError('बाह्य इन्टरनेट खोजका लागि कृपया तल आफ्नो व्यक्तिगत Gemini API Key राख्नुहोस्।');
       } else {
         setAiError('');
       }
@@ -468,7 +483,7 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
         headers: authHeaders,
         body: JSON.stringify({
           query: activeQuery,
-          useGoogleSearch: useExternalInternet,
+          useGoogleSearch: activeGoogle,
           candidates,
           userApiKey: userApiKey || undefined,
           preferredModel: verifiedMeta.model,
@@ -494,8 +509,13 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
 
   const handleSelectKindFilter = (nextFilter: 'all' | 'dafa' | 'anusuchi' | 'sabdartha') => {
     if (nextFilter === 'sabdartha') {
+      stopSabdakoshSpeech();
+      setSpeakingSabdakoshId(null);
       setKindFilter('sabdartha');
+      setSubmittedQuery('');
+      setAiResult(null);
       setAiError('');
+      setLastAiSignature('');
       return;
     }
     if (kindFilter === 'sabdartha') {
@@ -513,7 +533,7 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
     e.preventDefault();
     const trimmed = query.trim();
     if (kindFilter === 'sabdartha') {
-      setSubmittedQuery('');
+      setSubmittedQuery(trimmed);
       setAiResult(null);
       setAiError('');
       return;
@@ -562,7 +582,11 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
                 setLastAiSignature('');
               }
             }}
-            placeholder={placeholder}
+            placeholder={
+              kindFilter === 'sabdartha'
+                ? "शब्दार्थ खोज्न नेपाली वा Phonetic English (जस्तै: malpot, नापी) लेखी खोज्नुहोस् थिच्नुहोस्..."
+                : placeholder
+            }
             className={`w-full pl-8 pr-7 py-1.5 text-xs rounded-md border border-slate-200 bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 ${s.inputFocus}`}
           />
           {(hasQuery || hasSubmittedQuery) && (
@@ -594,6 +618,13 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
                 const checked = e.target.checked;
                 setUseExternalInternet(checked);
                 setAiError('');
+                if (checked && !canUseGeminiAi) {
+                  setShowKeyBox(true);
+                  setKeyMsg({
+                    type: 'err',
+                    text: 'बाह्य इन्टरनेट खोज चलाउन कृपया आफ्नो व्यक्तिगत Gemini API Key राख्नुहोस्।',
+                  });
+                }
               }}
               className="w-3 h-3 rounded text-emerald-600 focus:ring-emerald-500 cursor-pointer"
             />
@@ -657,6 +688,91 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
         </div>
       </form>
 
+      {/* Inline Personal Gemini API Key Box when बाह्य इन्टरनेट is ticked */}
+      {!isAdminOrOwner && (showKeyBox || (useExternalInternet && !hasPersonalKey)) && (
+        <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 p-2.5 space-y-2 text-[11px]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1 font-bold text-emerald-950">
+              <KeyRound className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+              <span>बाह्य इन्टरनेट खोजका लागि आफ्नै Gemini API Key राख्नुहोस्</span>
+            </span>
+            <div className="flex items-center gap-2">
+              <a
+                href="https://aistudio.google.com/api-keys"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-0.5 font-bold text-indigo-700 hover:underline"
+              >
+                <span>Key लिनुहोस्</span>
+                <ExternalLink className="w-3 h-3" />
+              </a>
+              <button
+                type="button"
+                onClick={() => setShowKeyBox(false)}
+                className="text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-1.5">
+            <input
+              type="password"
+              value={keyInput}
+              onChange={e => setKeyInput(e.target.value)}
+              placeholder="Gemini API Key (AIza...) यहाँ Paste गर्नुहोस्"
+              className="flex-1 px-2.5 py-1 rounded border border-emerald-300 bg-white text-slate-900 font-mono text-[11px] focus:outline-none focus:ring-1 focus:ring-emerald-500"
+            />
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                disabled={keyStatus === 'checking' || !keyInput.trim()}
+                onClick={async () => {
+                  setKeyMsg(null);
+                  const res = await savePersonalApiKey(keyInput);
+                  if (res.ok) {
+                    setKeyInput('');
+                    setKeyMsg({ type: 'ok', text: res.message });
+                    setAiError('');
+                    setShowKeyBox(false);
+                    if (query.trim()) {
+                      setSubmittedQuery(query.trim());
+                      void runFolderAiSearch(query.trim(), useExternalInternet, true);
+                    }
+                  } else {
+                    setKeyMsg({ type: 'err', text: res.message });
+                  }
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-300 text-white font-bold text-[11px] cursor-pointer shrink-0"
+              >
+                {keyStatus === 'checking' && <Loader2 className="w-3 h-3 animate-spin" />}
+                <span>सेभ गरी खोज्नुहोस्</span>
+              </button>
+              {hasPersonalKey && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await clearPersonalApiKey();
+                    setKeyMsg({ type: 'ok', text: 'Key हटाइयो।' });
+                  }}
+                  className="p-1 rounded border border-rose-200 text-rose-700 hover:bg-rose-50 cursor-pointer shrink-0"
+                  title="व्यक्तिगत Key हटाउनुहोस्"
+                >
+                  <Trash2 className="w-3 h-3" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          {keyMsg && (
+            <div className={`font-semibold ${keyMsg.type === 'ok' ? 'text-emerald-800' : 'text-rose-700'}`}>
+              {keyMsg.text}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Folder-Scoped Quick Examples (Parity with Top Search Bar) */}
       {kindFilter !== 'sabdartha' && !hasSubmittedQuery && (
         <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-slate-500">
@@ -670,7 +786,7 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
                 setSubmittedQuery(ex);
                 setLimit(8);
                 setAiError('');
-                if (isSignedIn) {
+                if (canUseGeminiAi || useExternalInternet) {
                   void runFolderAiSearch(ex, useExternalInternet);
                 }
               }}
@@ -690,14 +806,14 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
             <span>{aiError}</span>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
-            {!isSignedIn && (
+            {!canUseGeminiAi && !isAdminOrOwner && (
               <button
                 type="button"
-                onClick={() => void signInWithGoogle()}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-900 text-white text-[10px] font-bold cursor-pointer"
+                onClick={() => setShowKeyBox(true)}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-700 text-white text-[10px] font-bold cursor-pointer"
               >
-                <LogIn className="w-2.5 h-2.5 text-emerald-400" />
-                <span>Sign-In</span>
+                <KeyRound className="w-2.5 h-2.5" />
+                <span>Gemini Key राख्नुहोस्</span>
               </button>
             )}
             <button
@@ -1185,15 +1301,24 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
         </div>
       )}
 
-      {/* Matching शब्दार्थ / शब्दकोश Cards (strictly only when शब्दार्थ tab is clicked) */}
+      {/* Matching शब्दार्थ / शब्दकोश Cards (shown only after typing and pressing खोज्नुहोस्) */}
       {kindFilter === 'sabdartha' && (
         <div className="rounded-lg border border-amber-300 bg-white/95 p-3 space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex items-center gap-2 font-bold text-amber-950 flex-wrap">
               <Book className="w-4 h-4 text-amber-600 shrink-0" />
               <span>
-                नेपाली बृहत् तथा भूमि शब्दकोश:{' '}
-                <strong className="text-amber-800">{toDevaDigits(sabdakoshMatches.length)}</strong> शब्द
+                {hasSubmittedQuery ? (
+                  <>
+                    “{submittedQuery.trim()}” शब्दार्थ नतिजा:{' '}
+                    <strong className="text-amber-800">{toDevaDigits(sabdakoshMatches.length)}</strong> शब्द
+                  </>
+                ) : (
+                  <>
+                    नेपाली बृहत् तथा भूमि शब्दकोश:{' '}
+                    <strong className="text-amber-800">{toDevaDigits(sabdakoshScopedEntries.length)}</strong> शब्द उपलब्ध
+                  </>
+                )}
               </span>
               <div className="inline-flex items-center bg-amber-100/70 p-0.5 rounded-lg border border-amber-200 text-[11px]">
                 <button
@@ -1240,7 +1365,29 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
             </button>
           </div>
 
-          {sabdakoshMatches.length > 0 ? (
+          {!hasSubmittedQuery ? (
+            <div className="rounded-lg border border-amber-200 bg-amber-50/60 p-3 text-xs text-amber-950 space-y-2">
+              <div className="font-semibold">
+                नेपाली वा Phonetic English शब्द टाइप गरी माथिको <strong>“खोज्नुहोस्”</strong> (वा Enter) थिच्नुहोस्।
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span className="text-amber-800 font-semibold">उदाहरण खोज:</span>
+                {['malpot', 'jagga', 'adhikar', 'नापी', 'हदबन्दी'].map(ex => (
+                  <button
+                    key={ex}
+                    type="button"
+                    onClick={() => {
+                      setQuery(ex);
+                      setSubmittedQuery(ex);
+                    }}
+                    className="px-2 py-0.5 rounded bg-white hover:bg-amber-100 text-amber-900 border border-amber-200 font-medium cursor-pointer"
+                  >
+                    {ex}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : sabdakoshMatches.length > 0 ? (
             <div className="grid grid-cols-1 gap-2.5 max-h-[420px] overflow-y-auto pr-1">
               {sabdakoshMatches.slice(0, 40).map(({ entry, matchType }) => {
                 const isSpeaking = speakingSabdakoshId === entry.id;
@@ -1256,7 +1403,7 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
                     <div className="flex flex-wrap items-start justify-between gap-2">
                       <div className="space-y-0.5">
                         <div className="flex flex-wrap items-center gap-2">
-                          {matchType === 'exact' && query.trim().length > 0 && (
+                          {matchType === 'exact' && submittedQuery.trim().length > 0 && (
                             <span className="px-2 py-0.5 rounded-md text-[10px] font-extrabold bg-emerald-600 text-white">
                               सटीक अर्थ (Exact)
                             </span>
@@ -1362,7 +1509,7 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
             </div>
           ) : (
             <div className="rounded-lg bg-amber-50 border border-amber-200 p-4 text-center text-xs text-amber-900">
-              “{query.trim() || 'शब्द'}” शब्दकोशमा फेला परेन। कृपया हिज्जे जाँच्नुहोस् वा अर्को शब्द टाइप गर्नुहोस्।
+              “{submittedQuery.trim()}” शब्दकोशमा फेला परेन। कृपया हिज्जे जाँच्नुहोस् वा अर्को नेपाली वा Phonetic English शब्द टाइप गरी खोज्नुहोस्।
             </div>
           )}
         </div>

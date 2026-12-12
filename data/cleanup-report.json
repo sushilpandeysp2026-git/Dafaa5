@@ -1,0 +1,229 @@
+{
+  "generatedAt": "2026-12-09T07:06:47.866Z",
+  "contentHash": "645025a4723732a4",
+  "before": {
+    "dafaSummaries": 5353,
+    "pdfSummaries": 103,
+    "pdfMetadata": 83
+  },
+  "after": {
+    "dafaSummaries": 5275,
+    "pdfSummaries": 100,
+    "pdfMetadata": 83,
+    "shardCount": 63,
+    "manifestBytes": 134819,
+    "pdfCatalogBytes": 1162920
+  },
+  "actions": {
+    "totalDafaRemoved": 78,
+    "crossPdfContaminationRemoved": 19,
+    "duplicateSectionSummariesRemoved": 59,
+    "anusuchiFallbackLabelsFilled": 134,
+    "partialPdfSummariesRemoved": 3
+  },
+  "removedDafaSamples": [
+    {
+      "reason": "duplicate_section_summary",
+      "docId": "dafa_782ded34fe34df65",
+      "keptDocId": "dafa_c0b455cd104e9b25",
+      "pdfName": "राष्ट्रिय निकुञ्ज तथा वन्यजन्तु संरक्षण (चौँथो संसोधन २०४९) ऐन २०२९, २०५०-०२-२७.pdf",
+      "sectionId": "९.",
+      "droppedTitle": "राष्ट्रिय निकुञ्ज वा आरक्षभित्र निषिद्ध कार्यहरू",
+      "keptTitle": "राष्ट्रिय निकुञ्ज वा आरक्षभित्र प्रवेश आफ्नो दायित्वमा"
+    },
+    {
+      "reason": "duplicate_section_summary",
+      "docId": "dafa_40904a3cdb50e599",
+      "keptDocId": "dafa_43904ef5498d8658",
+      "pdfName": "निजामती सेवा (चौँथो संसोधन) ऐन २०४९ , २०७२-०३-२९.pdf",
+      "sectionId": "१.",
+      "droppedTitle": "दफा २",
+      "keptTitle": "संक्षिप्त नाम र प्रारम्भ"
+    },
+    {
+      "reason": "duplicate_section_summary",
+      "docId": "dafa_d4525a88373a77d9",
+      "keptDocId": "dafa_d5525c1bb14ead6e",
+      "pdfName": "निजामती सेवा (चौँथो संसोधन) ऐन २०४९ , २०७२-०३-२९.pdf",
+      "sectionId": "२.",
+      "droppedTitle": "दफा ३",
+      "keptTitle": "परिभाषा"
+    },
+    {
+      "reason": "duplicate_section_summary",
+      "docId": "dafa_543d09b3318cc737",
+      "keptDocId": "dafa_e6d41bf701985968",
+      "pdfName": "निजामती सेवा (चौँथो संसोधन) ऐन २०४९ , २०७२-०३-२९.pdf",
+      "sectionId": "३.",
+      "droppedTitle": "दफा ५",
+      "keptTitle": "निजामती सेवाको गठन"
+    },
+    {
+      "reason": "duplicate_section_summary",
+      "docId": "dafa_bde289a5451bc29c",
+      "keptDocId": "dafa_5fcb4d2b086df2f2",
+      "pdfName": "निजामती सेवा (चौँथो संसोधन) ऐन २०४९ , २०७२-०३-२९.pdf",
+      "sectionId": "४.",
+      "droppedTitle": "दफा ६",
+      "keptTitle": "श्रेणी"
+    },
+    {
+      "reason": "duplicate_section_summary",
+      "docId": "dafa_979321d508ec0847",
+      "keptDocId": "dafa_969320428ed7d2b2",
+      "pdfName": "निजामती सेवा (चौँथो संसोधन) ऐन २०४९ , २०७२-०३-२९.pdf",
+      "sectionId": "५.",
+      "droppedTitle": "सेवाका पदहरू",
+      "keptTitle": "सेवाका पदहरू"
+    },
+    {
+      "reason": "duplicate_section_summary",
+      "docId": "dafa_eedccfb7d0d5a5df",
+      "keptDocId": "dafa_969320428ed7d2b2",
+      "pdfName": "निजामती सेवा (चौँथो संसोधन) ऐन २०४९ , २०७२-०३-२९.pdf",
+      "sectionId": "५.",
+      "droppedTitle": "दफा ७",
+      "keptTitle": "सेवाका पदहरू"
+    },
+    {
+      "reason": "duplicate_section_summary",
+      "docId": "dafa_b2dad07b0345be5d",
+      "keptDocId": "dafa_afdacbc271825f1c",
+      "pdfName": "निजामती सेवा (चौँथो संसोधन) ऐन २०४९ , २०७२-०३-२९.pdf",
+      "sectionId": "५क.",
+      "droppedTitle": "कार्य विवरण",
+      "keptTitle": "कार्य विवरण"
+    },
+    {
+      "reason": "duplicate_section_summary",
+      "docId": "dafa_adaa2760370ea22c",
+      "keptDocId": "dafa_3ffb653bb9ddee97",
+      "pdfName": "निजामती सेवा (चौँथो संसोधन) ऐन २०४९ , २०७२-०३-२९.pdf",
+      "sectionId": "६.",
+      "droppedTitle": "दरबन्दी सिर्जना",
+      "keptTitle": "सेवा समूह तथा उपसमूहहरू"
+    },
+    {
+      "reason": "duplicate_section_summary",
+      "docId": "dafa_3ef86d95beaa1106",
+      "keptDocId": "dafa_3ffb653bb9ddee97",
+      "pdfName": "निजामती सेवा (चौँथो संसोधन) ऐन २०४९ , २०७२-०३-२९.pdf",
+      "sectionId": "६.",
+      "droppedTitle": "सेवा समूह तथा उपसमूहहरू",
+      "keptTitle": "सेवा समूह तथा उपसमूहहरू"
+    },
+    {
+      "reason": "duplicate_section_summary",
+      "docId": "dafa_85b8f9150de3c9da",
+      "keptDocId": "dafa_3ffb653bb9ddee97",
+      "pdfName": "निजामती सेवा (चौँथो संसोधन) ऐन २०४९ , २०७२-०३-२९.pdf",
+      "sectionId": "६.",
+      "droppedTitle": "दफा ८",
+      "keptTitle": "सेवा समूह तथा उपसमूहहरू"
+    },
+    {
+      "reason": "duplicate_section_summary",
+      "docId": "dafa_896c672328b1b42f",
+      "keptDocId": "dafa_43b55db196b91922",
+      "pdfName": "निजामती सेवा (चौँथो संसोधन) ऐन २०४९ , २०७२-०३-२९.pdf",
+      "sectionId": "७.",
+      "droppedTitle": "दफा ९",
+      "keptTitle": "दरबन्दी सिर्जना"
+    },
+    {
+      "reason": "duplicate_section_summary",
+      "docId": "dafa_9620016aa8a22ba4",
+      "keptDocId": "dafa_3f6ef794318416f3",
+      "pdfName": "निजामती सेवा (चौँथो संसोधन) ऐन २०४९ , २०७२-०३-२९.pdf",
+      "sectionId": "८.",
+      "droppedTitle": "संगठन संरचना र दरबन्दी",
+      "keptTitle": "निजामती सेवाको पदपूर्ति"
+    },
+    {
+      "reason": "duplicate_section_summary",
+      "docId": "dafa_a2cf77f47d588378",
+      "keptDocId": "dafa_3f6ef794318416f3",
+      "pdfName": "निजामती सेवा (चौँथो संसोधन) ऐन २०४९ , २०७२-०३-२९.pdf",
+      "sectionId": "८.",
+      "droppedTitle": "दफा १०",
+      "keptTitle": "निजामती सेवाको पदपूर्ति"
+    },
+    {
+      "reason": "duplicate_section_summary",
+      "docId": "dafa_e5862cd4f286dd23",
+      "keptDocId": "dafa_9fdea7c7a45043ad",
+      "pdfName": "निजामती सेवा (चौँथो संसोधन) ऐन २०४९ , २०७२-०३-२९.pdf",
+      "sectionId": "९.",
+      "droppedTitle": "दफा ११",
+      "keptTitle": "निजामती सेवाको पदपूर्ति"
+    },
+    {
+      "reason": "duplicate_section_summary",
+      "docId": "dafa_9cb5a356f72c2ed7",
+      "keptDocId": "dafa_88d2f885b6f10d8e",
+      "pdfName": "निजामती सेवा (चौँथो संसोधन) ऐन २०४९ , २०७२-०३-२९.pdf",
+      "sectionId": "१०.",
+      "droppedTitle": "दफा १३",
+      "keptTitle": "समावेशीकरण"
+    },
+    {
+      "reason": "duplicate_section_summary",
+      "docId": "dafa_42f28679a89b03a8",
+      "keptDocId": "dafa_84ae6daa5246152e",
+      "pdfName": "निजामती सेवा (पन्ध्रौँ संसोधन) नियमावली, २०५०,२०७६-०१-३०.pdf",
+      "sectionId": "२.",
+      "droppedTitle": "परिभाषा",
+      "keptTitle": "परिभाषा"
+    },
+    {
+      "reason": "duplicate_section_summary",
+      "docId": "dafa_ca7ad38b6cf3b687",
+      "keptDocId": "dafa_41c75a1042d61842",
+      "pdfName": "निजामती सेवा (पन्ध्रौँ संसोधन) नियमावली, २०५०,२०७६-०१-३०.pdf",
+      "sectionId": "३.",
+      "droppedTitle": "यस नियमावलीको व्याख्या",
+      "keptTitle": "यस नियमावलीको व्याख्या"
+    },
+    {
+      "reason": "duplicate_section_summary",
+      "docId": "dafa_9c395c81c1fbd26d",
+      "keptDocId": "dafa_6b4b1b6ebcc2e6e6",
+      "pdfName": "निजामती सेवा (पन्ध्रौँ संसोधन) नियमावली, २०५०,२०७६-०१-३०.pdf",
+      "sectionId": "३क.",
+      "droppedTitle": "व्यवस्थापन परीक्षण सम्बन्धी कार्यविधि",
+      "keptTitle": "व्यवस्थापन परीक्षण सम्बन्धी कार्यविधि"
+    },
+    {
+      "reason": "duplicate_section_summary",
+      "docId": "dafa_a14f7f4557bb2755",
+      "keptDocId": "dafa_c5199ff0b1e61a9a",
+      "pdfName": "निजामती सेवा (पन्ध्रौँ संसोधन) नियमावली, २०५०,२०७६-०१-३०.pdf",
+      "sectionId": "४.",
+      "droppedTitle": "संगठन संरचना र दरबन्दी सम्बन्धी व्यवस्था",
+      "keptTitle": "सङ्गठन संरचना र दरबन्दी सम्बन्धी व्यवस्था"
+    }
+  ],
+  "removedPdfSummaries": [
+    {
+      "reason": "partial_duplicate_of_full_summary",
+      "docId": "pdf_a77715f6bb892a99_executive_ne_p3_3",
+      "keptDocId": "pdf_45e6cd4cac586cb0_executive_ne_full",
+      "pdfName": "१.१. नेपालको संबिधान (२०७२-०६-०३).pdf",
+      "analyzedRange": "पृष्ठ ३–३ (कुल १८३ मध्ये)"
+    },
+    {
+      "reason": "partial_duplicate_of_full_summary",
+      "docId": "pdf_b0ef24c5bb376730_executive_ne_p48_48",
+      "keptDocId": "pdf_fa9316fdc61bbe69_executive_ne_full",
+      "pdfName": "१२.८. जग्गा नापजाँच तथा नक्सा स्रेस्ता अध्यावधिक सम्बन्धि निर्देशिका, २०८१.pdf",
+      "analyzedRange": "पृष्ठ ४८–४८ (कुल ११६ मध्ये)"
+    },
+    {
+      "reason": "partial_duplicate_of_full_summary",
+      "docId": "pdf_c790cd2a514e7515_executive_ne_p48_48",
+      "keptDocId": "pdf_79ae0a9ef2cf1224_executive_ne_full",
+      "pdfName": "जग्गा नापजाँच तथा नक्सा स्रेस्ता अध्यावधिक सम्बन्धि निर्देशिका, २०८१.pdf",
+      "analyzedRange": "पृष्ठ ४८–४८ (कुल ११६ मध्ये)"
+    }
+  ]
+}

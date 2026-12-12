@@ -9,7 +9,7 @@ import {
   Columns,
   GitCompare,
   FileText,
-  LogIn,
+  KeyRound,
   BookOpen,
 } from 'lucide-react';
 import type { LegalRow, StoredDafaSummaryRecord, StoredPdfSummaryRecord } from '../types';
@@ -44,6 +44,7 @@ import { safeFetchJson } from '../utils/safeFetchJson';
 import { getFirebaseAuthHeaders, useUserGeminiKeySession } from '../utils/userGeminiKeySession';
 
 interface DocumentCardQuickSearchProps {
+  isAdminOrOwner?: boolean;
   folderName: string;
   pdfName: string;
   pdfPath: string;
@@ -83,6 +84,7 @@ const MINI_THEME_STYLES: Record<ThemeColor, { ring: string; btn: string; badge: 
 };
 
 export const DocumentCardQuickSearch: React.FC<DocumentCardQuickSearchProps> = ({
+  isAdminOrOwner = false,
   folderName,
   pdfName,
   pdfPath,
@@ -97,7 +99,8 @@ export const DocumentCardQuickSearch: React.FC<DocumentCardQuickSearchProps> = (
   onSummarizePdf,
 }) => {
   const styles = MINI_THEME_STYLES[themeColor] || MINI_THEME_STYLES.indigo;
-  const { verifiedMeta, isSignedIn, userApiKey, signInWithGoogle } = useUserGeminiKeySession();
+  const { verifiedMeta, hasPersonalKey, userApiKey, openKeySetupModal } = useUserGeminiKeySession();
+  const canUseGeminiAi = Boolean(isAdminOrOwner || hasPersonalKey);
 
   const [query, setQuery] = useState('');
   const [submittedQuery, setSubmittedQuery] = useState('');
@@ -221,8 +224,8 @@ export const DocumentCardQuickSearch: React.FC<DocumentCardQuickSearchProps> = (
       return;
     }
 
-    // Local smart search always works instantly; deeper AI reading runs if user is signed in.
-    if (!isSignedIn) {
+    // Local smart search always works instantly; deeper AI reading runs only for Owner or user-with-personal-key.
+    if (!canUseGeminiAi) {
       return;
     }
 
@@ -384,14 +387,14 @@ export const DocumentCardQuickSearch: React.FC<DocumentCardQuickSearchProps> = (
             <AlertCircle className="w-3 h-3 text-amber-600 shrink-0" />
             <span className="truncate">{aiError}</span>
           </div>
-          {!isSignedIn && (
+          {!canUseGeminiAi && !isAdminOrOwner && (
             <button
               type="button"
-              onClick={() => void signInWithGoogle()}
-              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-slate-900 text-white text-[9px] font-bold shrink-0 cursor-pointer"
+              onClick={openKeySetupModal}
+              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-700 text-white text-[9px] font-bold shrink-0 cursor-pointer"
             >
-              <LogIn className="w-2.5 h-2.5 text-emerald-400" />
-              <span>Sign-In</span>
+              <KeyRound className="w-2.5 h-2.5" />
+              <span>Key राख्नुहोस्</span>
             </button>
           )}
         </div>

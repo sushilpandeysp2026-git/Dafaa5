@@ -76,3 +76,21 @@
   font-size: 11px !important;
   line-height: 1 !important;
 }
+
+/* Defer off-screen layout & paint for large legal lists and table rows (cuts mobile RAM & scroll jank) */
+.cv-auto-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 72px;
+}
+
+.cv-auto-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 128px;
+}
+
+/* Soft amber live-spoken sentence highlight */
+.spoken-sentence-active {
+  background-color: rgb(254 243 199 / 0.92);
+  border-left: 3px solid rgb(217 119 6);
+  transition: background-color 180ms ease;
+}

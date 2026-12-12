@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { flushSync } from 'react-dom';
 import {
   MessageSquareText,
   Sparkles,
@@ -27,9 +28,13 @@ import type {
 import { safeFetchJson } from '../utils/safeFetchJson';
 import { getFirebaseAuthHeaders, useUserGeminiKeySession } from '../utils/userGeminiKeySession';
 import {
+  diagnoseMicBlockReason,
   hasGrantedMicPermission,
+  isMicBlockedOrDeniedSync,
+  markMicPermissionDenied,
   markMicPermissionGranted,
   subscribeMicPermissionState,
+  triggerInstantMicPermissionPrompt,
 } from '../utils/micPermission';
 import {
   LOCKED_GEMINI_VOICE_NAME,
@@ -113,6 +118,32 @@ interface FloatingAiAssistantWidgetProps {
 
 const STORAGE_KEY = 'nepal_legal_floating_ai_pos_v2';
 
+function cleanRawErrorText(raw: string, fallback = 'आवाज प्रशोधनमा समस्या आयो।'): string {
+  if (!raw) return fallback;
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('{') && (trimmed.includes('"message"') || trimmed.includes('"error"'))) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      const inner = parsed?.error?.message || parsed?.message;
+      if (inner && typeof inner === 'string') {
+        if (/high demand|overloaded|spikes in demand|503|UNAVAILABLE/i.test(inner)) {
+          return 'Gemini AI सर्भरमा हाल अत्यधिक चाप छ। कृपया तल टाइप गरी सोध्नुहोस्।';
+        }
+        if (/quota|resource exhausted|429/i.test(inner)) {
+          return 'Gemini API को अनुरोध सीमा (Quota) सकिएको छ। कृपया आफ्नै Key राख्नुहोस् वा तल टाइप गर्नुहोस्।';
+        }
+        return inner;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  if (/high demand|overloaded|spikes in demand|503|UNAVAILABLE/i.test(trimmed)) {
+    return 'Gemini AI सर्भरमा हाल अत्यधिक चाप छ। कृपया तल टाइप गरी सोध्नुहोस्।';
+  }
+  return trimmed;
+}
+
 export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps> = ({
   onOpenChat,
   isOpen = false,
@@ -133,6 +164,7 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
     savePersonalApiKey,
     clearPersonalApiKey,
   } = useUserGeminiKeySession();
+  // Zero owner-key policy: regular users run free browser voice/local search unless they enter their own key
   const canUseGeminiAi = Boolean(isAdminOrOwner || hasPersonalKey);
 
   const [showHudKeyPanel, setShowHudKeyPanel] = useState(false);
@@ -140,6 +172,7 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
   const [hudKeyFeedback, setHudKeyFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const widgetRef = useRef<HTMLDivElement>(null);
+  const quickInputRef = useRef<HTMLInputElement>(null);
   const [position, setPosition] = useState<{ x: number; y: number } | null>(null);
   const [isDragging, setIsDragging] = useState(false);
 
@@ -162,9 +195,9 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
   const [autoplayBlocked, setAutoplayBlocked] = useState<boolean>(false);
   const [voiceNotice, setVoiceNotice] = useState<string>('');
   const [voiceError, setVoiceError] = useState<string>('');
-  const [isMicPermissionError, setIsMicPermissionError] = useState<boolean>(false);
-  const [micPermissionBlockedPermanent, setMicPermissionBlockedPermanent] = useState<boolean>(false);
-  const [micGrantedPersistent, setMicGrantedPersistent] = useState<boolean>(() =>
+  const [, setIsMicPermissionError] = useState<boolean>(false);
+  const [, setMicPermissionBlockedPermanent] = useState<boolean>(false);
+  const [, setMicGrantedPersistent] = useState<boolean>(() =>
     hasGrantedMicPermission()
   );
   const [hudVisible, setHudVisible] = useState<boolean>(false);
@@ -423,7 +456,9 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
         return;
       }
 
-      const selectedVoiceName = LOCKED_GEMINI_VOICE_NAME;
+      // Unconditionally use free authentic Nepali Male Pahadi BBC documentary voice for Nepali speech or zero-key mode
+      const useFreeMaleNeuralTts = lang === 'ne' || !userApiKey;
+      const selectedVoiceName = useFreeMaleNeuralTts ? 'FREE_SAGAR' : LOCKED_GEMINI_VOICE_NAME;
       setIsTtsPreparing(true);
 
       // Short first chunk (~260 chars) starts playing in ~0.8-1.4s while subsequent chunks prefetch in parallel
@@ -440,6 +475,20 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
             status: 200,
             data: { success: true, audioBase64: cachedHit },
           };
+        }
+        if (useFreeMaleNeuralTts) {
+          const resp = await safeFetchJson('/api/free-tts', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              text: chunkText,
+              language: lang,
+            }),
+          });
+          if (resp.ok && resp.data?.success && resp.data?.audioBase64) {
+            setCachedClientTtsAudio(cKey, String(resp.data.audioBase64));
+          }
+          return resp;
         }
         const authHeaders = await getFirebaseAuthHeaders();
         const resp = await safeFetchJson('/api/gemini/tts', {
@@ -464,7 +513,7 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
       try {
         const firstCached = getCachedClientTtsAudio(makeTtsCacheKey(chunks[0]));
         if (!firstCached) {
-          setVoiceStage(lang === 'en' ? 'Preparing voice...' : 'छिटो आवाज तयार गर्दैछ...');
+          setVoiceStage(lang === 'en' ? 'Preparing voice...' : 'नेपाली पुरुष आवाज तयार गर्दैछ...');
         }
         let nextPromise: ReturnType<typeof fetchChunkAudio> | null = fetchChunkAudio(chunks[0]);
 
@@ -533,7 +582,7 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
         setIsTtsPreparing(false);
       }
     },
-    [playBase64Wav, userApiKey, verifiedMeta.vertexai, voiceStyle]
+    [canUseGeminiAi, playBase64Wav, userApiKey, verifiedMeta.vertexai, voiceStyle]
   );
 
   const handleLocalTranscriptCommand = useCallback(
@@ -705,7 +754,23 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
           });
 
           if (!trResp.ok || !trResp.data?.success || !trResp.data?.text) {
-            setVoiceError(trResp.data?.error || 'आवाज बुझ्न सकिएन। कृपया पुनः स्पष्ट बोल्नुहोस्।');
+            const rawErr = String(trResp.data?.error || '');
+            const is503OrBusy =
+              trResp.status === 503 || /503|UNAVAILABLE|high demand|overloaded|चाप/i.test(rawErr);
+            const isKeyReq =
+              trResp.status === 401 ||
+              trResp.status === 403 ||
+              trResp.data?.upstreamStatus === 403 ||
+              /व्यक्तिगत Gemini API Key|Owner को सर्भर Gemini Key/i.test(rawErr);
+            if (isKeyReq && !isAdminOrOwner) {
+              setShowHudKeyPanel(true);
+            }
+            const cleanErrMsg = is503OrBusy
+              ? 'Gemini AI सर्भरमा हाल अत्यधिक चाप छ। कृपया "निःशुल्क आवाज निर्देशन" वा तल टाइप गरी सोध्नुहोस्।'
+              : rawErr && !rawErr.trim().startsWith('{')
+              ? rawErr
+              : 'आवाज बुझ्न सकिएन। कृपया पुनः स्पष्ट बोल्नुहोस् वा तल टाइप गर्नुहोस्।';
+            setVoiceError(cleanErrMsg);
             setVoiceStage('');
             setIsProcessing(false);
             return;
@@ -1002,12 +1067,31 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
     [cleanupRecordingResources, preferredLang, processRecordedAudioBlob, stopVoiceRecording]
   );
 
+  const focusQuickTypeFallback = useCallback((noticeText?: string) => {
+    flushSync(() => {
+      setHudVisible(true);
+      setIsListening(false);
+      setInterimTranscript('');
+      setVoiceStage('');
+      setIsMicPermissionError(false);
+      setMicPermissionBlockedPermanent(false);
+      setVoiceError('');
+      setVoiceNotice(
+        noticeText ||
+          'माइक अनुमति बिना नै तल टाइप गरी सोध्नुहोस् — पुरुष आवाजमै उत्तर सुनाइनेछ।'
+      );
+    });
+    const el = quickInputRef.current;
+    if (el) {
+      el.focus();
+    } else {
+      window.setTimeout(() => quickInputRef.current?.focus(), 40);
+    }
+  }, []);
+
   const startZeroKeySpeechRecognition = useCallback(() => {
     if (!isBrowserSpeechRecognitionSupported()) {
-      setIsMicPermissionError(false);
-      setVoiceError(
-        'यो ब्राउजरमा सिधा आवाज पहिचान समर्थित छैन। कृपया मोबाइल Chrome/Safari प्रयोग गर्नुहोस् वा तल टाइप गरेर सुन्नुहोस्।'
-      );
+      focusQuickTypeFallback('यो ब्राउजरमा आवाज पहिचान समर्थित छैन। तल टाइप गरी सोध्नुहोस्।');
       return;
     }
 
@@ -1044,6 +1128,8 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
       };
       speculativePrewarmRef.current = entry;
 
+      const useFreeWarmup = true; // Always warm up free male neural TTS ne-NP-SagarNeural (0 cost)
+
       entry.chunk0Promise = payloadPromise
         .then(async payload => {
           if (speculativePrewarmRef.current?.transcript !== clean) return undefined;
@@ -1058,24 +1144,32 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
           if (!cleaned) return undefined;
           const chunks = splitSpeechChunksProgressive(cleaned, 260, 950, 10);
           if (!chunks[0]) return undefined;
-          const cKey = `${LOCKED_GEMINI_VOICE_NAME}::${replyLang}::${chunks[0]}`;
+          const cKey = `${useFreeWarmup ? 'FREE_SAGAR' : LOCKED_GEMINI_VOICE_NAME}::${replyLang}::${chunks[0]}`;
           entry.chunk0Key = cKey;
           const existing = getCachedClientTtsAudio(cKey);
           if (existing) return existing;
-          const authHeaders = await getFirebaseAuthHeaders();
-          const resp = await safeFetchJson('/api/gemini/tts', {
-            method: 'POST',
-            headers: authHeaders,
-            body: JSON.stringify({
-              text: chunks[0],
-              language: replyLang,
-              voiceName: LOCKED_GEMINI_VOICE_NAME,
-              voiceStyle,
-              ttsModel: 'gemini-3.8-flash-lite-tts',
-              preferredVertexai: verifiedMeta.vertexai,
-              ...(userApiKey ? { userApiKey } : {}),
-            }),
-          });
+          const resp = useFreeWarmup
+            ? await safeFetchJson('/api/free-tts', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  text: chunks[0],
+                  language: replyLang,
+                }),
+              })
+            : await safeFetchJson('/api/gemini/tts', {
+                method: 'POST',
+                headers: await getFirebaseAuthHeaders(),
+                body: JSON.stringify({
+                  text: chunks[0],
+                  language: replyLang,
+                  voiceName: LOCKED_GEMINI_VOICE_NAME,
+                  voiceStyle,
+                  ttsModel: 'gemini-3.8-flash-lite-tts',
+                  preferredVertexai: verifiedMeta.vertexai,
+                  ...(userApiKey ? { userApiKey } : {}),
+                }),
+              });
           if (resp.ok && resp.data?.success && resp.data?.audioBase64) {
             const b64 = String(resp.data.audioBase64);
             setCachedClientTtsAudio(cKey, b64);
@@ -1089,6 +1183,9 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
     speechSessionRef.current = startBrowserSpeechRecognition({
       preferredLang,
       silenceHoldMs: 3000,
+      onStart: () => {
+        markMicPermissionGranted();
+      },
       onInterim: preview => {
         setInterimTranscript(preview);
         if (speculativePrewarmRef.current && speculativePrewarmRef.current.transcript !== preview.trim()) {
@@ -1113,16 +1210,23 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
         setIsListening(false);
         setInterimTranscript('');
         setVoiceStage('');
-        const isPermErr = /Microphone Permission|माइक्रोफोन अनुमति|not-allowed/i.test(errMsg);
-        setIsMicPermissionError(isPermErr);
-        setVoiceError(errMsg);
+        if (/Microphone Permission|माइक्रोफोन अनुमति|not-allowed|service-not-allowed|audio-capture|उपलब्ध छैन|माइक्रोफोन भेटिएन/i.test(errMsg)) {
+          focusQuickTypeFallback();
+          return;
+        }
+        setIsMicPermissionError(false);
+        setVoiceError('');
+        setVoiceNotice(errMsg || 'तल सिधै टाइप गरी सोध्नुहोस् — उत्तर आवाजमै सुनाइनेछ।');
+        window.setTimeout(() => quickInputRef.current?.focus(), 40);
       },
     });
   }, [
     allRows,
     cachedDafaMap,
     cachedPdfSummaries,
+    canUseGeminiAi,
     documents,
+    focusQuickTypeFallback,
     getActiveContext,
     handleLocalTranscriptCommand,
     preferredLang,
@@ -1135,17 +1239,9 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
   const handleMicFailure = useCallback(async (err: any) => {
     cleanupRecordingResources();
     const errName = String(err?.name || '');
-    const isPerm =
-      errName === 'NotAllowedError' ||
-      errName === 'PermissionDeniedError' ||
-      errName === 'SecurityError' ||
-      errName === '' ||
-      /permission|denied|allowed/i.test(String(err?.message || ''));
 
     if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
-      setIsMicPermissionError(false);
-      setMicPermissionBlockedPermanent(false);
-      setVoiceError('यो डिभाइसमा माइक्रोफोन भेटिएन। कृपया तल टाइप गरी सोध्नुहोस्।');
+      focusQuickTypeFallback('माइक उपलब्ध नभए पनि तल सिधै टाइप गरी सोध्नुहोस् — उत्तर आवाजमै सुनाइनेछ।');
       return;
     }
 
@@ -1157,10 +1253,15 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
       // permissions.query not supported in all browsers
     }
 
-    setIsMicPermissionError(isPerm);
-    setMicPermissionBlockedPermanent(permState === 'denied' || isPerm);
-    setVoiceError('माइक्रोफोन अनुमति (Microphone Permission) दिनुहोस्।');
-  }, [cleanupRecordingResources]);
+    if (permState !== 'denied' && errName !== 'NotAllowedError' && errName !== 'PermissionDeniedError' && isBrowserSpeechRecognitionSupported()) {
+      setIsMicPermissionError(false);
+      setMicPermissionBlockedPermanent(false);
+      startZeroKeySpeechRecognition();
+      return;
+    }
+
+    focusQuickTypeFallback();
+  }, [cleanupRecordingResources, focusQuickTypeFallback, startZeroKeySpeechRecognition]);
 
   const acquireAudioStreamWithFallback = useCallback(async (): Promise<MediaStream> => {
     try {
@@ -1179,54 +1280,23 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
     }
   }, []);
 
-  const handleRequestMicPermissionClick = async (e: React.MouseEvent) => {
-    e.stopPropagation();
-    unlockVoiceAudioPlayback();
-    setVoiceError('');
-    setVoiceNotice('');
-
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      if (!canUseGeminiAi && isBrowserSpeechRecognitionSupported()) {
-        setIsMicPermissionError(false);
-        startZeroKeySpeechRecognition();
-        return;
-      }
-      setIsMicPermissionError(false);
-      setVoiceError('यस ब्राउजरमा माइक्रोफोन समर्थित छैन। कृपया तल टाइप गरी सोध्नुहोस्।');
-      return;
-    }
-
-    try {
-      // Call getUserMedia immediately in the click handler to preserve the browser's user-gesture token
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      markMicPermissionGranted();
-      setIsMicPermissionError(false);
-      setMicPermissionBlockedPermanent(false);
-
-      if (!canUseGeminiAi) {
-        stream.getTracks().forEach(t => t.stop());
-        startZeroKeySpeechRecognition();
-        return;
-      }
-
-      stopRequestedRef.current = false;
-      beginGeminiRecordingWithStream(stream);
-    } catch (err: any) {
-      await handleMicFailure(err);
-    }
-  };
-
-  const startVoiceRecording = async (e: React.MouseEvent) => {
-    e.stopPropagation();
-    stopAudioPlayback();
-    unlockVoiceAudioPlayback();
+  const startVoiceRecording = useCallback(async (e?: React.MouseEvent | React.PointerEvent) => {
+    e?.stopPropagation();
 
     if (isListening) {
+      stopAudioPlayback();
       stopVoiceRecording();
       return;
     }
 
     if (isProcessing) return;
+
+    // Hardcoded: fire getUserMedia({ audio: true }) synchronously as the very first action
+    // inside the mic button click handler (0ms delay, before any await, audio unlock, or setState).
+    const permissionPromise = triggerInstantMicPermissionPrompt();
+
+    stopAudioPlayback();
+    unlockVoiceAudioPlayback();
 
     setHudVisible(true);
     setVoiceError('');
@@ -1236,36 +1306,117 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
     setInterimTranscript('');
     setAutoplayBlocked(false);
 
-    // Zero-API-Key Mode: use browser-native SpeechRecognition directly on user's mobile!
-    if (!canUseGeminiAi) {
-      markMicPermissionGranted();
-      startZeroKeySpeechRecognition();
-      return;
-    }
-
-    // Owner/Admin or personal-key Gemini Audio Mode
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      setVoiceError('यस ब्राउजरमा माइक्रोफोन समर्थित छैन।');
-      return;
-    }
-
+    let stream: MediaStream | null = null;
     try {
-      stopRequestedRef.current = false;
-      const stream = await acquireAudioStreamWithFallback();
+      stream = await permissionPromise;
       markMicPermissionGranted();
-      beginGeminiRecordingWithStream(stream);
     } catch (err: any) {
-      await handleMicFailure(err);
+      const errName = String(err?.name || '');
+      if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
+        markMicPermissionDenied();
+        setIsMicPermissionError(true);
+        const reason = await diagnoseMicBlockReason();
+        if (reason === 'iframe_blocked') {
+          setMicPermissionBlockedPermanent(true);
+          focusQuickTypeFallback('यो Preview फ्रेम (iframe) ले माइक्रोफोन रोकेको छ। कृपया एपलाई नयाँ ट्याबमा खोलेर माइक थिच्नुहोस् वा तल टाइप गरी सोध्नुहोस्।');
+        } else if (reason === 'insecure_context') {
+          setMicPermissionBlockedPermanent(true);
+          focusQuickTypeFallback('माइक्रोफोन प्रयोग गर्न सुरक्षित HTTPS जडान आवश्यक छ। तल टाइप गरी सोध्नुहोस्।');
+        } else {
+          setMicPermissionBlockedPermanent(reason === 'browser_denied');
+          focusQuickTypeFallback('माइक्रोफोन अनुमति अस्वीकृत/ब्लक छ। ब्राउजरको ठेगाना पट्टीको ताला (Lock) चिन्हबाट Microphone Allow गर्नुहोस् वा तल टाइप गरी सोध्नुहोस्।');
+        }
+        return;
+      }
+      if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
+        focusQuickTypeFallback('उपकरणमा माइक्रोफोन भेटिएन। तल टाइप गरी सोध्नुहोस्।');
+        return;
+      }
+      if (errName === 'NotSupportedError') {
+        focusQuickTypeFallback('यो ब्राउजरमा माइक्रोफोन अनुमति समर्थित छैन। तल टाइप गरी सोध्नुहोस्।');
+        return;
+      }
+      // Other error: fallback to zero-key recognition if supported
     }
-  };
+
+    // Zero-key mode: when user does not have a personal Gemini key,
+    // use browser speech recognition (0 key cost)
+    if (!userApiKey) {
+      if (stream) {
+        stream.getTracks().forEach(t => t.stop());
+      }
+      if (isBrowserSpeechRecognitionSupported()) {
+        startZeroKeySpeechRecognition();
+      } else {
+        focusQuickTypeFallback();
+      }
+      return;
+    }
+
+    // With user's personal Gemini API key:
+    if (stream) {
+      beginGeminiRecordingWithStream(stream);
+    } else if (isBrowserSpeechRecognitionSupported()) {
+      startZeroKeySpeechRecognition();
+    } else {
+      focusQuickTypeFallback();
+    }
+  }, [
+    beginGeminiRecordingWithStream,
+    focusQuickTypeFallback,
+    isListening,
+    isProcessing,
+    startZeroKeySpeechRecognition,
+    stopAudioPlayback,
+    stopVoiceRecording,
+    userApiKey,
+  ]);
+
+  useEffect(() => {
+    const checkHashOrEvent = () => {
+      if (typeof window === 'undefined') return;
+      const hash = window.location.hash.toLowerCase();
+      const params = new URLSearchParams(window.location.search);
+      if (hash === '#voice-mic' || hash === '#mic' || params.get('voice') === '1') {
+        // Never request microphone permission passively on URL hashchange; only open the HUD.
+        setHudVisible(true);
+      }
+    };
+    const onCustomTrigger = () => {
+      setHudVisible(true);
+    };
+    window.addEventListener('hashchange', checkHashOrEvent);
+    window.addEventListener('nepal-legal-trigger-mic', onCustomTrigger);
+    if (
+      typeof window !== 'undefined' &&
+      (window.location.hash.toLowerCase() === '#voice-mic' ||
+        new URLSearchParams(window.location.search).get('voice') === '1')
+    ) {
+      setHudVisible(true);
+    }
+    return () => {
+      window.removeEventListener('hashchange', checkHashOrEvent);
+      window.removeEventListener('nepal-legal-trigger-mic', onCustomTrigger);
+    };
+  }, [startVoiceRecording]);
 
   const handleQuickTextSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const q = quickTextInput.trim();
-    if (!q || isProcessing || isListening) return;
+    if (!q || isProcessing) return;
+    if (isListening) {
+      speechSessionRef.current?.abort();
+      speechSessionRef.current = null;
+      cleanupRecordingResources();
+      setIsListening(false);
+      setVoiceStage('');
+      setInterimTranscript('');
+    }
     unlockVoiceAudioPlayback();
     stopAudioPlayback();
     setQuickTextInput('');
+    setVoiceNotice('');
+    setVoiceError('');
     await handleLocalTranscriptCommand(q);
   };
 
@@ -1320,11 +1471,9 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
     source: 'launcher' | 'hud'
   ) => {
     if (e.button !== 0 && e.pointerType === 'mouse') return;
-    if (source === 'hud') {
-      const target = e.target as HTMLElement | null;
-      if (target?.closest('button, a, input, textarea, select, label, [data-no-drag="true"]')) {
-        return;
-      }
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('button, a, input, textarea, select, label, [data-no-drag="true"]')) {
+      return;
     }
     const cur = latestPosRef.current ?? position;
     const currentX = cur?.x ?? window.innerWidth - 195;
@@ -1346,14 +1495,6 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
 
   const langBadgeLabel =
     preferredLang === 'ne' ? 'ने' : preferredLang === 'en' ? 'EN' : 'ने/EN';
-
-  const isInsideIframe = (() => {
-    try {
-      return window.self !== window.top;
-    } catch {
-      return true;
-    }
-  })();
 
   return (
     <div
@@ -1451,7 +1592,7 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
             ) : (
               <span className="inline-flex items-center gap-1 text-emerald-300 font-semibold truncate">
                 <CheckCircle2 className="w-3 h-3 shrink-0" />
-                <span className="truncate">निःशुल्क मोबाइल आवाज (API Key बिना)</span>
+                <span className="truncate">निःशुल्क पहाडी पुरुष आवाज (Key बिना)</span>
               </span>
             )}
             {!isAdminOrOwner && (
@@ -1620,49 +1761,13 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
           )}
 
           {voiceError && (
-            isMicPermissionError && !micGrantedPersistent ? (
-              <div className="space-y-1.5" data-no-drag="true">
-                <button
-                  type="button"
-                  onClick={handleRequestMicPermissionClick}
-                  className="w-full text-left bg-rose-600 hover:bg-rose-500 active:scale-[0.99] border border-rose-400 rounded-lg px-3 py-2 text-white font-bold flex items-center justify-between gap-2 shadow-md cursor-pointer transition-all"
-                >
-                  <span className="inline-flex items-center gap-2 min-w-0">
-                    <Mic className="w-4 h-4 shrink-0 animate-pulse" />
-                    <span className="leading-snug">{voiceError}</span>
-                  </span>
-                  <span className="px-2 py-0.5 rounded bg-white/20 text-[10px] font-extrabold shrink-0 whitespace-nowrap">
-                    ट्याप गर्नुहोस्
-                  </span>
-                </button>
-                {micPermissionBlockedPermanent && (
-                  <div className="text-[10px] text-amber-200 bg-slate-800/90 border border-amber-500/40 rounded-lg px-2.5 py-1.5 leading-snug space-y-1">
-                    <div>
-                      पप-अप नखुलेमा: माथि ब्राउजर URL छेउको 🔒 / ⚙️ आइकन ट्याप गरी <b>Microphone → Allow</b> गर्नुहोस्।
-                    </div>
-                    {isInsideIframe && (
-                      <a
-                        href={typeof window !== 'undefined' ? window.location.href : '#'}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 text-amber-300 hover:text-amber-200 underline font-bold"
-                      >
-                        <span>नयाँ ट्याबमा खोली अनुमति दिनुहोस्</span>
-                        <ExternalLink className="w-3 h-3" />
-                      </a>
-                    )}
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div
-                data-no-drag="true"
-                style={{ touchAction: 'pan-y' }}
-                className="bg-rose-950/70 border border-rose-700/60 rounded-lg px-2.5 py-1.5 text-rose-200 break-words [overflow-wrap:anywhere] max-h-40 overflow-y-auto"
-              >
-                {voiceError}
-              </div>
-            )
+            <div
+              data-no-drag="true"
+              style={{ touchAction: 'pan-y' }}
+              className="bg-rose-950/70 border border-rose-700/60 rounded-lg px-2.5 py-1.5 text-rose-200 break-words [overflow-wrap:anywhere] max-h-40 overflow-y-auto text-[11px]"
+            >
+              {cleanRawErrorText(voiceError)}
+            </div>
           )}
 
           {voiceNotice && (
@@ -1792,19 +1897,31 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
             </div>
           )}
 
-          {/* Quick type-and-hear fallback input inside HUD */}
+          {/* Quick type-and-hear input inside HUD (also instant fallback on mic tap without permission) */}
           <form onSubmit={e => void handleQuickTextSubmit(e)} className="flex items-center gap-1.5 pt-1">
             <input
+              ref={quickInputRef}
               type="text"
               value={quickTextInput}
-              onChange={e => setQuickTextInput(e.target.value)}
-              placeholder="वा यहाँ टाइप गरी सोध्नुहोस्..."
-              disabled={isListening || isProcessing}
+              onChange={e => {
+                const val = e.target.value;
+                setQuickTextInput(val);
+                if (isListening && val) {
+                  speechSessionRef.current?.abort();
+                  speechSessionRef.current = null;
+                  cleanupRecordingResources();
+                  setIsListening(false);
+                  setVoiceStage('');
+                  setInterimTranscript('');
+                }
+              }}
+              placeholder="यहाँ टाइप गरी सोध्नुहोस् (माइक अनुमति बिना पनि चल्छ)..."
+              disabled={isProcessing}
               className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-100 placeholder:text-slate-400 text-[11px] focus:outline-none focus:ring-1 focus:ring-indigo-500"
             />
             <button
               type="submit"
-              disabled={!quickTextInput.trim() || isListening || isProcessing}
+              disabled={!quickTextInput.trim() || isProcessing}
               className="p-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:bg-slate-700 text-white cursor-pointer shrink-0"
               title="पठाउनुहोस् र आवाजमा सुन्नुहोस्"
             >
@@ -1844,18 +1961,22 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
           {langBadgeLabel}
         </button>
 
-        <button
-          type="button"
-          onClick={startVoiceRecording}
-          disabled={isProcessing}
+        <a
+          href="#voice-mic"
+          onPointerDown={e => e.stopPropagation()}
+          onClick={e => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (!isProcessing) void startVoiceRecording(e);
+          }}
           className={`p-2.5 rounded-full shadow-lg border transition-all cursor-pointer flex items-center justify-center ${
             isListening
               ? 'bg-rose-600 text-white border-rose-400 animate-pulse scale-110'
               : isProcessing
-              ? 'bg-amber-500 text-white border-amber-300'
+              ? 'bg-amber-500 text-white border-amber-300 pointer-events-none'
               : 'bg-white hover:bg-indigo-50 text-indigo-700 border-indigo-300'
           }`}
-          title="API Key बिना नै नेपाली वा अङ्ग्रेजीमा बोलि voice reply सुन्नुहोस्"
+          title="Sign-in बिना नै सिधै बोलेर आवाज निर्देशन दिनुहोस्"
           aria-label="आवाज निर्देशन (Microphone)"
         >
           {isProcessing ? (
@@ -1865,15 +1986,15 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
           ) : (
             <Mic className="w-4 h-4" />
           )}
-        </button>
+        </a>
       </div>
 
-      {/* Main Draggable Floating Button ("कानुनी सहायक") */}
+      {/* Main Draggable Floating Button ("कानुनी सहायक") with direct linkable Mic */}
       <div
         data-launcher-pill="true"
         onPointerDown={e => beginDragFromPointerDown(e, 'launcher')}
         style={{ touchAction: 'none' }}
-        className={`group flex items-center gap-2 px-3.5 py-2.5 rounded-2xl shadow-2xl border transition-all duration-150 ${
+        className={`group flex items-center gap-2 pl-3 pr-1.5 py-1.5 rounded-2xl shadow-2xl border transition-all duration-150 ${
           isDragging ? 'cursor-grabbing scale-[1.03]' : 'cursor-grab hover:scale-[1.02]'
         } ${
           isOpen
@@ -1889,6 +2010,33 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
         <span className="font-bold text-xs sm:text-sm tracking-tight whitespace-nowrap">
           कानुनी सहायक
         </span>
+        <a
+          href="#voice-mic"
+          data-no-drag="true"
+          onPointerDown={e => e.stopPropagation()}
+          onClick={e => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (!isProcessing) void startVoiceRecording(e);
+          }}
+          className={`ml-0.5 p-1.5 rounded-xl border transition-all cursor-pointer flex items-center justify-center shrink-0 ${
+            isListening
+              ? 'bg-rose-500 text-white border-rose-300 animate-pulse'
+              : isProcessing
+              ? 'bg-amber-500 text-white border-amber-300 pointer-events-none'
+              : 'bg-white/15 hover:bg-white/25 text-white border-white/25'
+          }`}
+          title="कानुनी सहायक माइक — ट्याप गरी सिधै आवाज निर्देशन दिनुहोस्"
+          aria-label="कानुनी सहायक माइक"
+        >
+          {isProcessing ? (
+            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+          ) : isListening ? (
+            <MicOff className="w-3.5 h-3.5" />
+          ) : (
+            <Mic className="w-3.5 h-3.5" />
+          )}
+        </a>
       </div>
     </div>
   );

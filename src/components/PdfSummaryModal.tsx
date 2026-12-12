@@ -18,6 +18,7 @@ import {
   ArrowRight,
   Columns,
   Database,
+  KeyRound,
   LogIn,
   Globe,
   Trash2,
@@ -167,9 +168,10 @@ export const PdfSummaryModal: React.FC<PdfSummaryModalProps> = ({
   const [summarySource, setSummarySource] = useState<'firestore' | 'gemini' | null>(null);
   const [errorMsg, setErrorMsg] = useState<string>('');
   const {
-    isSignedIn,
+    userApiKey,
+    hasPersonalKey,
     verifiedMeta,
-    signInWithGoogle,
+    openKeySetupModal,
   } = useUserGeminiKeySession();
   const [result, setResult] = useState<PdfSummaryResult | null>(null);
   const [copied, setCopied] = useState<boolean>(false);
@@ -357,10 +359,11 @@ export const PdfSummaryModal: React.FC<PdfSummaryModalProps> = ({
         }
       }
 
-      if (!isSignedIn && !canWriteMasterStore) {
+      if (!canWriteMasterStore && !hasPersonalKey) {
         setErrorMsg(
-          'नयाँ AI PDF सारांश तयार गर्न वा विशेष प्रश्न सोध्न पहिले Google बाट Sign-In गर्नुहोस्। मास्टर स्टोरमा उपलब्ध सारांश हेर्न Sign-In चाहिँदैन।'
+          'नयाँ AI PDF सारांश तयार गर्न वा विशेष प्रश्न सोध्न कृपया आफ्नो व्यक्तिगत Gemini API Key राख्नुहोस्। मास्टर स्टोरमा उपलब्ध सारांश हेर्न Key चाहिँदैन।'
         );
+        openKeySetupModal();
         setLoading(false);
         return;
       }
@@ -381,12 +384,9 @@ export const PdfSummaryModal: React.FC<PdfSummaryModalProps> = ({
           startPage: parsedStart,
           endPage: parsedEnd,
           customQuestion: customQuestion.trim() || undefined,
-          ...(isSignedIn
-            ? {
-                preferredModel: verifiedMeta.model,
-                preferredVertexai: verifiedMeta.vertexai,
-              }
-            : {}),
+          userApiKey: userApiKey || undefined,
+          preferredModel: verifiedMeta.model,
+          preferredVertexai: verifiedMeta.vertexai,
         }),
       });
       if (!ok || !data.success || !data.summary) {
@@ -718,19 +718,19 @@ export const PdfSummaryModal: React.FC<PdfSummaryModalProps> = ({
             </button>
           </div>
 
-          {!isSignedIn && !canWriteMasterStore && (
+          {!canWriteMasterStore && !hasPersonalKey && (
             <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200/80 text-xs">
               <span className="inline-flex items-center gap-1.5 text-slate-700">
-                <LogIn className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
-                <span>नयाँ AI सारांश वा विशेष प्रश्न सोध्न Google बाट Sign-In गर्नुहोस्।</span>
+                <KeyRound className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                <span>नयाँ AI सारांश वा विशेष प्रश्न सोध्न आफ्नो व्यक्तिगत Gemini API Key राख्नुहोस् (Sign-In बिना नै चल्छ)।</span>
               </span>
               <button
                 type="button"
-                onClick={() => void signInWithGoogle()}
+                onClick={() => openKeySetupModal()}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-bold text-[11px] cursor-pointer"
               >
-                <LogIn className="w-3.5 h-3.5 text-emerald-400" />
-                <span>Google Sign-In</span>
+                <KeyRound className="w-3.5 h-3.5 text-amber-300" />
+                <span>Key राख्नुहोस्</span>
               </button>
             </div>
           )}

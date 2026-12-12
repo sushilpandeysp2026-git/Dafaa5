@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Sparkles, Globe, RefreshCw, ExternalLink, ShieldCheck, AlertCircle, LogIn } from 'lucide-react';
+import { Sparkles, Globe, RefreshCw, ExternalLink, ShieldCheck, AlertCircle, KeyRound } from 'lucide-react';
 import type { GroundingSource, LegalRow, StoredDafaSummaryRecord } from '../types';
 import { safeFetchJson } from '../utils/safeFetchJson';
 import { getFirebaseAuthHeaders, useUserGeminiKeySession } from '../utils/userGeminiKeySession';
@@ -8,19 +8,22 @@ interface Folder11LawIntelligencePanelProps {
   allRows: LegalRow[];
   cachedDafaMap?: Map<string, StoredDafaSummaryRecord>;
   onOpenPdf: (path: string, page: string) => void;
+  isAdminOrOwner?: boolean;
 }
 
 export const Folder11LawIntelligencePanel: React.FC<Folder11LawIntelligencePanelProps> = ({
   allRows,
   cachedDafaMap,
   onOpenPdf,
+  isAdminOrOwner = false,
 }) => {
   const {
-    isSignedIn,
     userApiKey,
+    hasPersonalKey,
     verifiedMeta,
-    signInWithGoogle,
+    openKeySetupModal,
   } = useUserGeminiKeySession();
+  const canUseGeminiAi = Boolean(isAdminOrOwner || hasPersonalKey);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [researchResult, setResearchResult] = useState<{
@@ -31,8 +34,9 @@ export const Folder11LawIntelligencePanel: React.FC<Folder11LawIntelligencePanel
   } | null>(null);
 
   const runFolder11Research = async () => {
-    if (!isSignedIn) {
-      setError('एकीकृत कानुनी विश्लेषण र वेब जाँच चलाउन कृपया पहिले Google बाट Sign-In गर्नुहोस्।');
+    if (!canUseGeminiAi) {
+      setError('बाह्य वेब विश्लेषण चलाउन कृपया आफ्नो व्यक्तिगत Gemini API Key राख्नुहोस्।');
+      openKeySetupModal();
       return;
     }
 
@@ -99,19 +103,19 @@ export const Folder11LawIntelligencePanel: React.FC<Folder11LawIntelligencePanel
         </button>
       </div>
 
-      {!isSignedIn && (
+      {!canUseGeminiAi && (
         <div className="rounded-xl bg-white border border-purple-200 p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
           <span className="inline-flex items-center gap-1.5 text-purple-950">
-            <LogIn className="w-3.5 h-3.5 text-purple-600 shrink-0" />
-            <span>AI विश्लेषणको लागि Google बाट Sign-In गर्नुहोस्।</span>
+            <KeyRound className="w-3.5 h-3.5 text-purple-600 shrink-0" />
+            <span>बाह्य AI विश्लेषणको लागि कृपया आफ्नो व्यक्तिगत Gemini API Key राख्नुहोस् (Sign-In बिना नै चल्छ)।</span>
           </span>
           <button
             type="button"
-            onClick={() => void signInWithGoogle()}
+            onClick={() => openKeySetupModal()}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-bold cursor-pointer"
           >
-            <LogIn className="w-3.5 h-3.5 text-emerald-400" />
-            <span>Google Sign-In</span>
+            <KeyRound className="w-3.5 h-3.5 text-amber-300" />
+            <span>Key राख्नुहोस्</span>
           </button>
         </div>
       )}

@@ -66,6 +66,7 @@ interface PdfCanvasViewerProps {
   onOpenOrdinancePdf?: (pdfPath: string, page?: string, highlight?: string) => void;
   suspended?: boolean;
   allowDownload?: boolean;
+  isAdminOrOwner?: boolean;
   compact?: boolean;
   onNumPages?: (numPages: number) => void;
   onPageChange?: (page: number) => void;
@@ -297,6 +298,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
   onOpenOrdinancePdf,
   suspended = false,
   allowDownload = false,
+  isAdminOrOwner = false,
   compact = false,
   onNumPages,
   onPageChange,
@@ -338,7 +340,8 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
   const prewarmTimerRef = useRef<number | null>(null);
   const onHighlightMatchRef = useRef(onHighlightMatch);
   onHighlightMatchRef.current = onHighlightMatch;
-  const { userApiKey, verifiedMeta } = useUserGeminiKeySession();
+  const { userApiKey, hasPersonalKey, verifiedMeta } = useUserGeminiKeySession();
+  const canUseGeminiAi = Boolean(isAdminOrOwner || hasPersonalKey);
   const onNumPagesRef = useRef(onNumPages);
   onNumPagesRef.current = onNumPages;
   const onPageChangeRef = useRef(onPageChange);
@@ -1116,8 +1119,8 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
               }
             }
 
-            // 3. Scanned Image / Zero-Text PDF Highlighting via fast Gemini Vision (with per-page cache)
-            if (!didHighlightOnCanvas && (rawItems.length === 0 || isScannedPage)) {
+            // 3. Scanned Image / Zero-Text PDF Highlighting via fast Gemini Vision (strictly for owner or personal-key users)
+            if (canUseGeminiAi && !didHighlightOnCanvas && (rawItems.length === 0 || isScannedPage)) {
               const scanKey = `${pdfPath}::${safePage}::${highlightText || ''}`;
               const cachedScan = scannedHighlightCacheRef.current.get(scanKey);
               if (cachedScan) {

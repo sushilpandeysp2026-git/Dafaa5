@@ -30,8 +30,13 @@ import { findApplicableOrdinances, findSectionAmendmentsForPdf } from '../utils/
 import { OrdinanceHoverBadge } from './OrdinanceHoverBadge';
 import { safeFetchJson } from '../utils/safeFetchJson';
 import { findHighlightedDafaSummary } from '../utils/highlightedDafaLookup';
-import { narrateNepaliDocumentaryText, stopNarrator } from '../utils/nepaliNarrator';
+import {
+  narrateNepaliDocumentaryText,
+  stopNarrator,
+  type ActiveSpeechChunkInfo,
+} from '../utils/nepaliNarrator';
 import { VoiceSpeedLockControls } from './VoiceSpeedLockControls';
+import { useUserGeminiKeySession } from '../utils/userGeminiKeySession';
 
 interface PdfViewerModalProps {
   isOpen: boolean;
@@ -60,6 +65,9 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({
   onPageChange,
   onOpenReportForPdf,
 }) => {
+  const { hasPersonalKey, userApiKey } = useUserGeminiKeySession();
+  const canUseGeminiAi = Boolean(isAdminOrOwner || hasPersonalKey);
+
   const [overrideDoc, setOverrideDoc] = React.useState<{
     pdfPath: string;
     pdfName: string;
@@ -162,12 +170,14 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({
 
   const [readStatus, setReadStatus] = React.useState<'idle' | 'loading' | 'speaking'>('idle');
   const [readNotice, setReadNotice] = React.useState<string>('');
+  const [activeSpeechChunk, setActiveSpeechChunk] = React.useState<ActiveSpeechChunkInfo | null>(null);
   const narrationCancelRef = React.useRef<boolean>(false);
 
   const stopReadingPage = React.useCallback(() => {
     narrationCancelRef.current = true;
     stopNarrator();
     setReadStatus('idle');
+    setActiveSpeechChunk(null);
   }, []);
 
   // Stop speaking when page changes or modal closes
@@ -236,15 +246,20 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({
 
     const intro = `${activePdfName}, पृष्ठ ${toDeva(currentPage)}। `;
     await narrateNepaliDocumentaryText({
-      text: `${intro}${spokenText.slice(0, 2600)}`,
+      text: `${intro}${spokenText}`,
       language: 'ne',
+      userApiKey: userApiKey || undefined,
       onStatus: st => {
         if (!narrationCancelRef.current) setReadStatus(st);
+      },
+      onChunkChange: info => {
+        if (!narrationCancelRef.current) setActiveSpeechChunk(info);
       },
       onError: msg => {
         if (!narrationCancelRef.current) {
           setReadNotice(msg);
           setReadStatus('idle');
+          setActiveSpeechChunk(null);
         }
       },
       isCancelled: () => narrationCancelRef.current,
@@ -259,6 +274,8 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({
     activeHighlightText,
     allRows,
     cachedDafaMap,
+    userApiKey,
+    canUseGeminiAi,
   ]);
 
   if (!isOpen || !activePdfPath) return null;
@@ -423,18 +440,29 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({
         </div>
 
         {(readStatus !== 'idle' || readNotice) && (
-          <div className="px-3 py-1 bg-slate-900 border-b border-slate-700 flex flex-wrap items-center justify-between gap-2 text-[11px] shrink-0">
-            <div className="flex items-center gap-2 text-emerald-300 font-semibold truncate">
-              {readStatus !== 'idle' && (
-                <span>
-                  {readStatus === 'loading'
-                    ? 'पृष्ठ पाठ निकालिँदै र डकुमेन्ट्री आवाज तयार गरिँदैछ...'
-                    : `पृष्ठ ${toDeva(currentPage)} नेपाली पुरुष डकुमेन्ट्री आवाजमा पढिँदैछ...`}
-                </span>
-              )}
-              {readNotice && <span className="text-amber-300">{readNotice}</span>}
+          <div className="px-3 py-1.5 bg-slate-900 border-b border-slate-700 space-y-1 text-[11px] shrink-0">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-emerald-300 font-semibold truncate">
+                {readStatus !== 'idle' && (
+                  <span>
+                    {readStatus === 'loading'
+                      ? 'पृष्ठ पाठ निकालिँदै र डकुमेन्ट्री आवाज तयार गरिँदैछ...'
+                      : `पृष्ठ ${toDeva(currentPage)} नेपाली पुरुष डकुमेन्ट्री आवाजमा पढिँदैछ${
+                          activeSpeechChunk && activeSpeechChunk.total > 1
+                            ? ` (${toDeva(activeSpeechChunk.index + 1)}/${toDeva(activeSpeechChunk.total)})`
+                            : ''
+                        }`}
+                  </span>
+                )}
+                {readNotice && <span className="text-amber-300">{readNotice}</span>}
+              </div>
+              <VoiceSpeedLockControls variant="dark" compact />
             </div>
-            <VoiceSpeedLockControls variant="dark" compact />
+            {readStatus === 'speaking' && activeSpeechChunk?.text && (
+              <div className="spoken-sentence-active rounded px-2.5 py-1 text-xs text-slate-900 font-medium leading-snug line-clamp-2">
+                {activeSpeechChunk.text}
+              </div>
+            )}
           </div>
         )}
 
@@ -448,6 +476,7 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({
             ordinanceAmendments={sectionAmendments}
             onOpenOrdinancePdf={handleOpenOrdinancePdf}
             allowDownload={isAdminOrOwner}
+            isAdminOrOwner={isAdminOrOwner}
             onNumPages={setTotalPages}
             onPageChange={setCurrentPage}
             onHighlightMatch={setHighlightMatch}

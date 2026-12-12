@@ -599,7 +599,7 @@ const VIRAMA = '्';
 
 const devaTranslitCache = new Map<string, [string, string]>();
 
-function transliterateDevaWordPair(word: string): [string, string] {
+export function transliterateDevaWordPair(word: string): [string, string] {
   const cached = devaTranslitCache.get(word);
   if (cached) return cached;
 
@@ -761,7 +761,7 @@ function getRowPhoneticBuckets(row: LegalRow): {
   return built;
 }
 
-function consonantSkeleton(canon: string): string {
+export function consonantSkeleton(canon: string): string {
   if (!canon) return '';
   return canon[0] + canon.slice(1).replace(/[aeiou]/g, '');
 }

@@ -1,4 +1,4 @@
-import { auth } from '../firebase';
+import { getActiveAuthUser } from '../utils/googleAuthSession';
 import type {
   ApprovedRepoDocumentEntry,
   DafaSummaryItem,
@@ -119,7 +119,7 @@ export async function fetchAuthRoleFromServer(
   } | null,
   forceRefresh = false
 ): Promise<ClientAuthRoleState | null> {
-  const user = userOverride ?? auth.currentUser;
+  const user = userOverride ?? getActiveAuthUser();
   if (!user) {
     clearClientAuthRole();
     return null;
@@ -212,7 +212,7 @@ export async function addAdminViaServer(params: {
   messageNe: string;
   githubSynced: boolean;
 }> {
-  const user = auth.currentUser;
+  const user = getActiveAuthUser();
   if (!user) throw new Error('कृपया पहिले Owner खाताबाट Google Sign-In गर्नुहोस्।');
   const idToken = await user.getIdToken();
   const { ok, data } = await safeFetchJson('/api/admins', {
@@ -245,7 +245,7 @@ export async function removeAdminViaServer(params: {
   messageNe: string;
   githubSynced: boolean;
 }> {
-  const user = auth.currentUser;
+  const user = getActiveAuthUser();
   if (!user) throw new Error('कृपया पहिले Owner खाताबाट Google Sign-In गर्नुहोस्।');
   const idToken = await user.getIdToken();
   const { ok, data } = await safeFetchJson('/api/admins', {
@@ -277,7 +277,7 @@ export async function migrateAdminsViaServer(
   githubSynced: boolean;
   githubError?: string;
 }> {
-  const user = auth.currentUser;
+  const user = getActiveAuthUser();
   if (!user) throw new Error('कृपया पहिले Owner खाताबाट Google Sign-In गर्नुहोस्।');
   const idToken = await user.getIdToken();
   const { ok, data } = await safeFetchJson('/api/admins', {
@@ -625,8 +625,222 @@ async function persistBundleToIdb(params: {
   ]).catch(() => null);
 }
 
+export interface SummaryShardEntry {
+  id: string;
+  file: string;
+  pdfKey: string;
+  pdfPath: string;
+  pdfName: string;
+  count: number;
+  bytes: number;
+  hash: string;
+  sections: string[];
+}
+
+export interface SummaryShardManifest {
+  version: number;
+  updatedAt: string;
+  contentHash: string;
+  totalDafa: number;
+  totalPdf: number;
+  totalMeta: number;
+  shardCount: number;
+  pdfCatalogFile: string;
+  pdfCatalogHash: string;
+  shards: SummaryShardEntry[];
+}
+
+const SHARD_LRU_MAX = 20;
+const shardMemoryLru = new Map<string, StoredDafaSummaryRecord[]>();
+const shardInFlight = new Map<string, Promise<StoredDafaSummaryRecord[]>>();
+let cachedShardManifest: SummaryShardManifest | null = null;
+let manifestInFlight: Promise<SummaryShardManifest | null> | null = null;
+let idleHydrationActive = false;
+
+function scheduleIdleTask(fn: () => void, timeoutMs = 1500): void {
+  if (typeof window === 'undefined') return;
+  const ric = (window as any).requestIdleCallback;
+  if (typeof ric === 'function') {
+    ric(fn, { timeout: timeoutMs });
+  } else {
+    window.setTimeout(fn, 40);
+  }
+}
+
+function setShardLru(shardId: string, records: StoredDafaSummaryRecord[]): void {
+  if (shardMemoryLru.has(shardId)) {
+    shardMemoryLru.delete(shardId);
+  } else if (shardMemoryLru.size >= SHARD_LRU_MAX) {
+    const oldest = shardMemoryLru.keys().next().value;
+    if (oldest) shardMemoryLru.delete(oldest);
+  }
+  shardMemoryLru.set(shardId, records);
+}
+
+export async function fetchSummaryShardManifest(force = false): Promise<SummaryShardManifest | null> {
+  if (typeof window === 'undefined') return null;
+  if (!force && cachedShardManifest) return cachedShardManifest;
+  if (!force && manifestInFlight) return manifestInFlight;
+
+  const run = (async () => {
+    try {
+      const res = await fetch('/data/summary-shards/manifest.json', {
+        headers: { Accept: 'application/json' },
+        cache: force ? 'no-cache' : 'default',
+      });
+      if (!res.ok) return null;
+      const json = (await res.json()) as SummaryShardManifest;
+      if (!json || !Array.isArray(json.shards) || !json.contentHash) return null;
+      cachedShardManifest = json;
+      return json;
+    } catch {
+      return null;
+    }
+  })().finally(() => {
+    manifestInFlight = null;
+  });
+
+  manifestInFlight = run;
+  return run;
+}
+
+async function fetchSingleSummaryShard(
+  entry: SummaryShardEntry,
+  manifestHash: string
+): Promise<StoredDafaSummaryRecord[]> {
+  const memHit = shardMemoryLru.get(entry.id);
+  if (memHit) {
+    setShardLru(entry.id, memHit);
+    return memHit;
+  }
+  const existing = shardInFlight.get(entry.id);
+  if (existing) return existing;
+
+  const idbKey = `summary_shard_${entry.id}_${entry.hash || manifestHash}`;
+  const run = (async () => {
+    const cached = await idbGet<StoredDafaSummaryRecord[]>(idbKey).catch(() => null);
+    if (Array.isArray(cached) && cached.length > 0) {
+      setShardLru(entry.id, cached);
+      return cached;
+    }
+    const res = await fetch(`/data/summary-shards/${encodeURIComponent(entry.file)}?v=${encodeURIComponent(entry.hash || manifestHash)}`, {
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok) return [];
+    const items = (await res.json()) as StoredDafaSummaryRecord[];
+    if (!Array.isArray(items)) return [];
+    setShardLru(entry.id, items);
+    void idbSet(idbKey, items).catch(() => {});
+    return items;
+  })()
+    .catch(() => [] as StoredDafaSummaryRecord[])
+    .finally(() => {
+      shardInFlight.delete(entry.id);
+    });
+
+  shardInFlight.set(entry.id, run);
+  return run;
+}
+
+/**
+ * Loads a single PDF's dafa summary shard on demand (median ~142 KB raw / ~25 KB gzip)
+ * so opening any law renders its summaries within milliseconds before full idle prefetch finishes.
+ */
+export async function ensurePdfDafaShardLoaded(pdfPathOrName: string): Promise<StoredDafaSummaryRecord[]> {
+  const needle = String(pdfPathOrName || '').trim().toLowerCase();
+  if (!needle) return [];
+  const manifest = await fetchSummaryShardManifest(false);
+  if (!manifest) return [];
+  const entry = manifest.shards.find(
+    s =>
+      s.pdfKey === needle ||
+      s.pdfPath.toLowerCase() === needle ||
+      s.pdfName.toLowerCase() === needle ||
+      (needle.length > 8 && (s.pdfKey.includes(needle) || needle.includes(s.pdfName.toLowerCase())))
+  );
+  if (!entry) return [];
+  return fetchSingleSummaryShard(entry, manifest.contentHash);
+}
+
+function hydrateAllShardsSilentlyInIdle(
+  manifest: SummaryShardManifest,
+  pdfSummaries: StoredPdfSummaryRecord[],
+  pdfMetadata: TursoPdfMetadataRecord[],
+  initialDafas: StoredDafaSummaryRecord[],
+  alreadyLoadedIds: Set<string>
+): void {
+  if (idleHydrationActive || typeof window === 'undefined') return;
+  const remaining = manifest.shards.filter(s => !alreadyLoadedIds.has(s.id));
+  if (remaining.length === 0) return;
+
+  idleHydrationActive = true;
+  const collected: StoredDafaSummaryRecord[] = [...initialDafas];
+  const BATCH_SIZE = 4;
+  let cursor = 0;
+
+  const processNextBatch = () => {
+    if (cursor >= remaining.length) {
+      idleHydrationActive = false;
+      const mergedFinal = smartMergeDafaRecords([], collected);
+      const snapshotIso = manifest.updatedAt || computeMaxUpdatedIso(pdfSummaries, mergedFinal, pdfMetadata);
+      const signature = `manifest:${manifest.contentHash}|d:${mergedFinal.length}|p:${pdfSummaries.length}`;
+      void persistBundleToIdb({
+        pdfSummaries,
+        dafaSummaries: mergedFinal,
+        pdfMetadata,
+        watermarkIso: snapshotIso,
+        lastDeltaCheckAt: 0,
+        snapshotSignature: signature,
+        lastStaticCheckAt: Date.now(),
+      }).then(() => {
+        try {
+          window.dispatchEvent(
+            new CustomEvent('nepal_legal_shards_hydrated_v1', {
+              detail: { pdfSummaries, dafaSummaries: mergedFinal, pdfMetadata },
+            })
+          );
+        } catch {
+          // ignore dispatch error
+        }
+      });
+      return;
+    }
+
+    const batch = remaining.slice(cursor, cursor + BATCH_SIZE);
+    cursor += BATCH_SIZE;
+    void Promise.all(batch.map(entry => fetchSingleSummaryShard(entry, manifest.contentHash)))
+      .then(results => {
+        for (const items of results) {
+          if (items.length > 0) collected.push(...items);
+        }
+        // Broadcast progressive update partway through so search/summaries fill smoothly without waiting for all 63 shards
+        if (cursor === BATCH_SIZE * 3 || cursor === BATCH_SIZE * 8) {
+          try {
+            window.dispatchEvent(
+              new CustomEvent('nepal_legal_shards_hydrated_v1', {
+                detail: { pdfSummaries, dafaSummaries: [...collected], pdfMetadata },
+              })
+            );
+          } catch {
+            // ignore
+          }
+        }
+        scheduleIdleTask(processNextBatch, 2000);
+      })
+      .catch(() => {
+        scheduleIdleTask(processNextBatch, 3000);
+      });
+  };
+
+  scheduleIdleTask(processNextBatch, 600);
+}
+
 async function probeStaticSnapshotSignature(): Promise<string | null> {
   if (typeof window === 'undefined') return null;
+  const manifest = await fetchSummaryShardManifest(false);
+  if (manifest?.contentHash) {
+    return `manifest:${manifest.contentHash}|d:${manifest.totalDafa}|p:${manifest.totalPdf}`;
+  }
   try {
     const res = await fetch('/data/summaries.json', {
       method: 'HEAD',
@@ -655,6 +869,59 @@ async function fetchStaticRepoSummariesSnapshot(): Promise<{
   if (staticSnapshotInFlight) return staticSnapshotInFlight;
 
   const run = (async () => {
+    // Primary fast path: load lightweight manifest + pdf-summaries catalog + core Constitution shard immediately,
+    // then silently stream the remaining per-PDF shards in idle background batches without freezing the UI.
+    try {
+      const manifest = await fetchSummaryShardManifest(false);
+      if (manifest && manifest.shards.length > 0) {
+        const catalogRes = await fetch(
+          `/data/summary-shards/${encodeURIComponent(manifest.pdfCatalogFile || 'pdf-summaries.json')}?v=${encodeURIComponent(manifest.pdfCatalogHash || manifest.contentHash)}`,
+          { headers: { Accept: 'application/json' } }
+        );
+        if (catalogRes.ok) {
+          const catalog = (await catalogRes.json()) as any;
+          const pdfSummaries = Array.isArray(catalog?.pdfSummaries)
+            ? (catalog.pdfSummaries as StoredPdfSummaryRecord[])
+            : [];
+          const pdfMetadata = Array.isArray(catalog?.pdfMetadata)
+            ? (catalog.pdfMetadata as TursoPdfMetadataRecord[])
+            : [];
+
+          // Warm top 3 high-traffic laws immediately (Constitution & Muluki Codes); rest load silently in idle
+          const priorityShards = manifest.shards
+            .filter(s => /संविधान|संबिधान|मुलुकी अपराध|मुलुकी देवानी/.test(s.pdfName))
+            .slice(0, 3);
+          const initialChunks = await Promise.all(
+            priorityShards.map(s => fetchSingleSummaryShard(s, manifest.contentHash))
+          );
+          const initialDafas = initialChunks.flat();
+          const loadedIds = new Set(priorityShards.map(s => s.id));
+
+          hydrateAllShardsSilentlyInIdle(
+            manifest,
+            pdfSummaries,
+            pdfMetadata,
+            initialDafas,
+            loadedIds
+          );
+
+          const snapshotIso =
+            typeof manifest.updatedAt === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(manifest.updatedAt)
+              ? manifest.updatedAt
+              : computeMaxUpdatedIso(pdfSummaries, initialDafas, pdfMetadata);
+
+          return {
+            pdfSummaries,
+            dafaSummaries: initialDafas,
+            pdfMetadata,
+            watermarkIso: snapshotIso,
+          };
+        }
+      }
+    } catch {
+      // Fall through cleanly to monolithic snapshot fallback
+    }
+
     try {
       const res = await fetch('/data/summaries.json', {
         headers: { Accept: 'application/json' },
@@ -688,7 +955,6 @@ async function fetchStaticRepoSummariesSnapshot(): Promise<{
         idbGet<CachedCollectionPayload<TursoPdfMetadataRecord>>(IDB_META_CACHE_KEY).catch(() => null),
       ]);
 
-      // Non-destructive smart merge: preserves clean updafaSummary/updafaItems & newer records
       const mergedPdfs = smartMergePdfRecords(existingPdfIdb?.records || [], pdfSummaries);
       const mergedDafas = smartMergeDafaRecords(existingDafaIdb?.records || [], dafaSummaries);
       const mergedMetas = mergeByPath(existingMetaIdb?.records || [], pdfMetadata);
@@ -1294,7 +1560,7 @@ export async function triggerUpdafaInventoryScan(options?: {
   totalDetectedUpdafas: number;
   githubSynced: boolean;
 }> {
-  const user = auth.currentUser;
+  const user = getActiveAuthUser();
   if (!user || !isCurrentUserAdminOrOwner(user.uid)) {
     throw new Error('उपदफा संख्या स्क्यान गर्ने अनुमति Owner वा Admin लाई मात्र छ।');
   }
@@ -1346,7 +1612,7 @@ async function postSummariesToServer(payload: {
   githubSynced: boolean;
   githubError?: string;
 }> {
-  const user = auth.currentUser;
+  const user = getActiveAuthUser();
   if (!user || !isCurrentUserAdminOrOwner(user.uid)) {
     throw new Error('Turso मास्टर स्टोरमा सेभ गर्ने अनुमति Owner वा Admin लाई मात्र छ।');
   }
@@ -1692,7 +1958,7 @@ export async function deleteSummaryFromTurso(params: {
   docId?: string;
   pdfPath?: string;
 }): Promise<{ deletedCount: number; githubSynced: boolean; messageNe: string }> {
-  const user = auth.currentUser;
+  const user = getActiveAuthUser();
   if (!user || !isCurrentUserOwner(user.uid)) {
     throw new Error('सारांश वा PDF डिलिट गर्ने अधिकार स्थायी Owner लाई मात्र छ।');
   }
@@ -1735,7 +2001,7 @@ export async function triggerDailyBackupViaServer(): Promise<{
     admins: number;
   };
 }> {
-  const user = auth.currentUser;
+  const user = getActiveAuthUser();
   if (!user || !isCurrentUserOwner(user.uid)) {
     throw new Error('दैनिक ब्याकअप चलाउने अधिकार स्थायी Owner लाई मात्र छ।');
   }
@@ -1836,12 +2102,12 @@ export async function fetchSabdakoshFromTursoOrStatic(options?: {
 
   if (
     !options?.forceRefresh &&
-    prevSig &&
     cachedIdb?.records &&
     cachedIdb.records.length >= 60000
   ) {
     const hydratedCached = hydrateSabdakoshEntries(cachedIdb.records);
-    const isFresh = Date.now() - cachedIdb.fetchedAt < DELTA_CHECK_MIN_INTERVAL_MS * 10;
+    const isFresh =
+      prevSig && Date.now() - cachedIdb.fetchedAt < DELTA_CHECK_MIN_INTERVAL_MS * 10;
     void (async () => {
       let currentBase = hydratedCached;
       if (!isFresh) {
@@ -1883,6 +2149,11 @@ export async function fetchSabdakoshFromTursoOrStatic(options?: {
           ? mergeSabdakoshWithTursoDelta(staticData, data.entries)
           : hydrateSabdakoshEntries(data.entries);
       if (finalEntries.length > 0) {
+        try {
+          localStorage.setItem(SABDAKOSH_STATIC_SIG_KEY, `${finalEntries.length}:turso`);
+        } catch {
+          // ignore storage quota
+        }
         await idbSet<CachedCollectionPayload<SabdakoshEntry>>(IDB_SABDAKOSH_CACHE_KEY, {
           records: finalEntries,
           fetchedAt: Date.now(),
@@ -1917,7 +2188,7 @@ export async function saveSabdakoshEntriesViaServer(payload: {
   totalEntries: number;
   githubSynced: boolean;
 }> {
-  const user = auth.currentUser;
+  const user = getActiveAuthUser();
   if (!user) {
     throw new Error('प्रमाणीकरण आवश्यक छ। कृपया पहिले Google Sign-In गर्नुहोस्।');
   }
@@ -1949,7 +2220,7 @@ export async function deleteSabdakoshEntryViaServer(id: string): Promise<{
   totalEntries: number;
   githubSynced: boolean;
 }> {
-  const user = auth.currentUser;
+  const user = getActiveAuthUser();
   if (!user) {
     throw new Error('प्रमाणीकरण आवश्यक छ। कृपया पहिले Google Sign-In गर्नुहोस्।');
   }
@@ -1980,7 +2251,7 @@ export async function syncSabdakoshGitHubViaServer(): Promise<{
   totalEntries: number;
   message?: string;
 }> {
-  const user = auth.currentUser;
+  const user = getActiveAuthUser();
   if (!user) {
     throw new Error('प्रमाणीकरण आवश्यक छ। कृपया पहिले Google Sign-In गर्नुहोस्।');
   }
@@ -2014,7 +2285,7 @@ export async function extractSabdakoshPdfPagesViaServer(params: {
   extractedPages: Array<{ pageNumber: number; text: string }>;
   promptTemplate: string;
 }> {
-  const user = auth.currentUser;
+  const user = getActiveAuthUser();
   if (!user) {
     throw new Error('प्रमाणीकरण आवश्यक छ। कृपया पहिले Google Sign-In गर्नुहोस्।');
   }

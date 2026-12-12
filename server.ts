@@ -40,6 +40,7 @@ import {
   parseVoiceCommandWithGemini,
   runFolder11ResearchWithGemini,
 } from './src/services/geminiVoiceService.js';
+import { generateFreeMaleNepaliTts } from './src/services/freeEdgeTtsService.js';
 import { getGeminiPoolStatus, verifyAllGeminiKeys } from './src/services/geminiKeyPool.js';
 import {
   validateUserGeminiKey,
@@ -84,6 +85,7 @@ import dailyBackupApiHandler from './api/daily-backup.js';
 import userGeminiKeyApiHandler from './api/user-gemini-key.js';
 import updafaInventoryApiHandler from './api/updafa-inventory.js';
 import sabdakoshApiHandler from './api/sabdakosh.js';
+import syncParityApiHandler from './api/sync-parity.js';
 import {
   getUserSavedGeminiKeySecret,
   verifyFirebaseTokenAndResolveRole,
@@ -300,7 +302,7 @@ app.post('/api/pdf-submissions/upload', express.json({ limit: '38mb' }), async (
 app.post('/api/gemini/transcribe', express.json({ limit: '10mb' }), async (req, res) => {
   try {
     const body = req.body || {};
-    const creds = await resolveUserGeminiCredentials(req, body);
+    const creds = await resolveUserGeminiCredentials(req, body, false);
     const result = await transcribeAudioWithGemini(
       String(body.audioBase64 || ''),
       body.mimeType ? String(body.mimeType) : undefined,
@@ -322,7 +324,7 @@ app.post('/api/gemini/transcribe', express.json({ limit: '10mb' }), async (req, 
 app.post('/api/gemini/analyze-document', express.json({ limit: '18mb' }), async (req, res) => {
   try {
     const body = req.body || {};
-    const creds = await resolveUserGeminiCredentials(req, body, true);
+    const creds = await resolveUserGeminiCredentials(req, body, false);
     const result = await analyzeUploadedDocumentForLaws({
       fileName: String(body.fileName || 'document'),
       mimeType: String(body.mimeType || 'text/plain'),
@@ -345,7 +347,7 @@ app.post('/api/gemini/analyze-document', express.json({ limit: '18mb' }), async 
 app.post('/api/gemini/generate-report', express.json({ limit: '4mb' }), async (req, res) => {
   try {
     const body = req.body || {};
-    const creds = await resolveUserGeminiCredentials(req, body, true);
+    const creds = await resolveUserGeminiCredentials(req, body, false);
     const report = await generateStructuredLegalReport({
       topic: String(body.topic || ''),
       templateType: body.templateType,
@@ -368,7 +370,7 @@ app.post('/api/gemini/generate-report', express.json({ limit: '4mb' }), async (r
 app.post('/api/gemini/locate-highlight', express.json({ limit: '4mb' }), async (req, res) => {
   try {
     const body = req.body || {};
-    const creds = await resolveUserGeminiCredentials(req, body, true);
+    const creds = await resolveUserGeminiCredentials(req, body, false);
     const result = await locatePdfHighlightInScannedPage({
       imageBase64: String(body.imageBase64 || ''),
       mimeType: body.mimeType ? String(body.mimeType) : 'image/jpeg',
@@ -401,6 +403,9 @@ app.all('/api/save-summary', express.json({ limit: '15mb' }), (req, res) => {
 });
 app.all('/api/daily-backup', express.json({ limit: '2mb' }), (req, res) => {
   void dailyBackupApiHandler(req, res);
+});
+app.get('/api/sync-parity', (req, res) => {
+  void syncParityApiHandler(req, res);
 });
 app.all('/api/user-gemini-key', express.json({ limit: '64kb' }), (req, res) => {
   void userGeminiKeyApiHandler(req, res);
@@ -439,11 +444,11 @@ app.post('/api/gemini/validate-user-key', async (req, res) => {
   }
 });
 
-// 0c. Dual-Mode Smart Legal Search using User's Signed-In / Validated Gemini API Key or Live External Web Fallback
+// 0c. Dual-Mode Smart Legal Search using User's Own Gemini API Key (or Owner key for Admin)
 app.post('/api/gemini/smart-search', async (req, res) => {
   try {
     const body = req.body || {};
-    const creds = await resolveUserGeminiCredentials(req, body, true);
+    const creds = await resolveUserGeminiCredentials(req, body, false);
     const result = await runSmartLegalSearchWithUserKey({
       query: String(body.query || ''),
       userApiKey: creds.userApiKey || '',
@@ -457,15 +462,40 @@ app.post('/api/gemini/smart-search', async (req, res) => {
     });
     res.json({ success: true, result });
   } catch (err: any) {
-    res.status(400).json({
-      success: false,
-      error: err?.message || 'स्मार्ट खोज पूरा गर्न सकिएन।',
-    });
+    sendGeminiErrorJson(res, err, 'स्मार्ट खोज पूरा गर्न सकिएन।');
   }
 });
 
+function cleanGeminiErrorMessage(raw: string, fallback: string): string {
+  if (!raw) return fallback;
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('{') && (trimmed.includes('"message"') || trimmed.includes('"error"'))) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      const inner = parsed?.error?.message || parsed?.message;
+      if (inner && typeof inner === 'string') {
+        if (/high demand|overloaded|spikes in demand|503|UNAVAILABLE/i.test(inner)) {
+          return 'Gemini AI सर्भरमा हाल अत्यधिक चाप छ। कृपया केही समयपछि पुनः प्रयास गर्नुहोस् वा निःशुल्क स्थानीय खोज/सारांश प्रयोग गर्नुहोस्।';
+        }
+        if (/quota|resource exhausted|429/i.test(inner)) {
+          return 'Gemini API को अनुरोध सीमा (Quota) सकिएको छ। कृपया आफ्नै Key राख्नुहोस् वा स्थानीय मोड प्रयोग गर्नुहोस्।';
+        }
+        return inner;
+      }
+    } catch {
+      // not JSON
+    }
+  }
+  if (/high demand|overloaded|spikes in demand|503|UNAVAILABLE/i.test(trimmed)) {
+    return 'Gemini AI सर्भरमा हाल अत्यधिक चाप छ। कृपया केही समयपछि पुनः प्रयास गर्नुहोस् वा निःशुल्क स्थानीय खोज/सारांश प्रयोग गर्नुहोस्।';
+  }
+  return trimmed || fallback;
+}
+
 function sendGeminiErrorJson(res: express.Response, err: any, fallbackMessage: string) {
   const upstreamStatus = err instanceof GeminiServiceError ? err.status : 500;
+  const safeMessage = cleanGeminiErrorMessage(String(err?.message || ''), fallbackMessage);
+
   // AI Studio nginx intercepts 403, 502, 503, 504 with HTML pages (/forbidden.html, /warmup.html).
   // Return 422 / 500 so clients always receive structured JSON with the exact upstreamStatus.
   const safeHttpStatus =
@@ -478,14 +508,14 @@ function sendGeminiErrorJson(res: express.Response, err: any, fallbackMessage: s
   res.status(safeHttpStatus).json({
     success: false,
     upstreamStatus,
-    error: err?.message || fallbackMessage,
+    error: safeMessage,
   });
 }
 
 async function resolveUserGeminiCredentials(
   req: express.Request,
   body: Record<string, any> = {},
-  allowPublicServerPool = false
+  _allowPublicServerPool = false
 ): Promise<{
   userApiKey?: string;
   preferredModel?: string;
@@ -502,7 +532,7 @@ async function resolveUserGeminiCredentials(
       userApiKey: bodyKey,
       preferredModel: bodyModel,
       preferredVertexai: bodyVertex,
-      allowServerKey: allowPublicServerPool,
+      allowServerKey: false,
     };
   }
 
@@ -524,28 +554,27 @@ async function resolveUserGeminiCredentials(
           preferredModel: bodyModel || saved.preferredModel,
           preferredVertexai:
             bodyVertex !== undefined ? bodyVertex : saved.preferredVertexai,
-          allowServerKey: isPrivileged || allowPublicServerPool,
+          allowServerKey: isPrivileged,
         };
       }
-      if (!isPrivileged && !allowPublicServerPool) {
-        throw new GeminiServiceError(
-          403,
-          'Owner को सर्भर Gemini Key सामान्य प्रयोगकर्ताका लागि प्रयोग हुँदैन। Google Sign-In बाट प्रयोगकर्ताको व्यक्तिगत Gemini API Key स्वतः प्राप्त गर्न नसकिने भएकाले AI जवाफ केवल अधिकृत (Owner/Admin) खाताबाट मात्र उपलब्ध छ।'
-        );
+      if (isPrivileged) {
+        return {
+          preferredModel: bodyModel,
+          preferredVertexai: bodyVertex,
+          allowServerKey: true,
+        };
       }
-      return {
-        preferredModel: bodyModel,
-        preferredVertexai: bodyVertex,
-        allowServerKey: true,
-      };
+      throw new GeminiServiceError(
+        403,
+        'Owner को सर्भर Gemini Key सामान्य प्रयोगकर्ताका लागि प्रयोग हुँदैन। कृपया बाह्य इन्टरनेट वा Gemini AI को लागि आफ्नै व्यक्तिगत Gemini API Key राख्नुहोस्।'
+      );
     }
   }
 
-  return {
-    preferredModel: bodyModel,
-    preferredVertexai: bodyVertex,
-    allowServerKey: allowPublicServerPool,
-  };
+  throw new GeminiServiceError(
+    403,
+    'Owner को सर्भर Gemini Key सार्वजनिक रूपमा प्रयोग हुँदैन। कृपया आफ्नै व्यक्तिगत Gemini API Key राख्नुहोस् (वा Gemini Key बिना नै स्थानीय खोज र आवाज निर्देशन चलाउनुहोस्)।'
+  );
 }
 
 // 1. Gemini AI PDF Summary Endpoint
@@ -608,6 +637,11 @@ app.post('/api/gemini/summarize-dafas', async (req, res) => {
 
 app.post('/api/_maintenance/repair-titles', async (req, res) => {
   try {
+    const authHeader = req.headers.authorization;
+    const caller = authHeader ? await verifyFirebaseTokenAndResolveRole(authHeader).catch(() => null) : null;
+    if (!caller?.isAdminOrOwner) {
+      return res.status(403).json({ success: false, error: 'Owner/Admin permission required' });
+    }
     const { pdfPath, items, model, omitCorruptedText } = req.body || {};
     const results = await repairTitlesBatchFromPdf(String(pdfPath || ''), items || [], {
       model: model ? String(model) : undefined,
@@ -619,12 +653,12 @@ app.post('/api/_maintenance/repair-titles', async (req, res) => {
   }
 });
 
-// 3b. Gemini Multi-Turn Legal Chatbot Endpoint (uses user key or public pool + live web fallback)
+// 3b. Gemini Multi-Turn Legal Chatbot Endpoint (strictly user's own key or Owner/Admin)
 app.post('/api/gemini/chat', async (req, res) => {
   try {
     const body = req.body || {};
     const { history, message, taskMode, enableSearch, activeContext } = body;
-    const creds = await resolveUserGeminiCredentials(req, body, true);
+    const creds = await resolveUserGeminiCredentials(req, body, false);
     const result = await chatWithLegalAssistant({
       history: Array.isArray(history) ? history : [],
       message: String(message || ''),
@@ -642,12 +676,12 @@ app.post('/api/gemini/chat', async (req, res) => {
   }
 });
 
-// 3c. Gemini Google Search Grounding Endpoint (supports live external web fallback)
+// 3c. Gemini Google Search Grounding Endpoint (strictly user's own key or Owner/Admin)
 app.post('/api/gemini/search-grounding', async (req, res) => {
   try {
     const body = req.body || {};
     const { query, contextTitle } = body;
-    const creds = await resolveUserGeminiCredentials(req, body, true);
+    const creds = await resolveUserGeminiCredentials(req, body, false);
     const result = await searchLegalUpdatesWithGrounding({
       query: String(query || ''),
       contextTitle: contextTitle ? String(contextTitle) : undefined,
@@ -662,24 +696,12 @@ app.post('/api/gemini/search-grounding', async (req, res) => {
   }
 });
 
-// 3e. TTS Audio Generation Endpoint (gemini-3.8-flash-tts / gemini-3.8-flash-lite-tts)
+// 3e. TTS Audio Generation Endpoint (strictly user's own key or Owner/Admin)
 app.post('/api/gemini/tts', async (req, res) => {
   try {
     const body = req.body || {};
     const { text, style, language, ttsModel } = body;
-    let ttsCreds = {
-      userApiKey: body?.userApiKey ? String(body.userApiKey).trim() : undefined,
-      preferredModel: body?.preferredModel ? String(body.preferredModel) : undefined,
-      preferredVertexai:
-        typeof body?.preferredVertexai === 'boolean' ? body.preferredVertexai : undefined,
-      allowServerKey: true,
-    };
-    try {
-      const resolved = await resolveUserGeminiCredentials(req, body);
-      ttsCreds = { ...ttsCreds, ...resolved, allowServerKey: true };
-    } catch {
-      // Fall back to server key for public TTS narration
-    }
+    const ttsCreds = await resolveUserGeminiCredentials(req, body, false);
     const safeVoice = 'Sadaltager' as const;
     const safeStyle = 'nepali_documentary' as const;
     const safeTtsModel =
@@ -694,7 +716,7 @@ app.post('/api/gemini/tts', async (req, res) => {
       ttsModel: safeTtsModel,
       userApiKey: ttsCreds.userApiKey,
       preferredVertexai: ttsCreds.preferredVertexai,
-      allowServerKey: true,
+      allowServerKey: ttsCreds.allowServerKey,
     });
     res.json({ success: true, audioBase64 });
   } catch (err: any) {
@@ -702,12 +724,58 @@ app.post('/api/gemini/tts', async (req, res) => {
   }
 });
 
-// 3f. Voice Command Intent Parser Endpoint (signed-in user session)
+// 3e-free. Zero-key Free Nepali Male Pahadi BBC Documentary TTS (ne-NP-SagarNeural / en-GB-RyanNeural)
+app.post('/api/free-tts', async (req, res) => {
+  try {
+    let body: Record<string, any> =
+      req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body) ? req.body : {};
+    if (!body.text && typeof req.body === 'string' && req.body.trim()) {
+      try {
+        body = JSON.parse(req.body);
+      } catch {
+        // ignore invalid json string
+      }
+    }
+    if (!body.text && !req.readableEnded) {
+      const rawChunks: Buffer[] = [];
+      let total = 0;
+      for await (const chunk of req) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        total += buf.length;
+        if (total > 256 * 1024) break;
+        rawChunks.push(buf);
+      }
+      const rawStr = Buffer.concat(rawChunks).toString('utf8').trim();
+      if (rawStr.startsWith('{')) {
+        try {
+          body = JSON.parse(rawStr);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    const text = String(body.text || '').trim();
+    const language = body.language === 'ne' || body.language === 'en' ? body.language : undefined;
+    if (!text) {
+      res.status(400).json({ success: false, error: 'आवाज निकाल्न पाठ आवश्यक छ।' });
+      return;
+    }
+    const result = await generateFreeMaleNepaliTts(text, { language });
+    res.json({ success: true, ...result });
+  } catch (err: any) {
+    res.status(503).json({
+      success: false,
+      error: err?.message || 'निःशुल्क नेपाली पुरुष आवाज तयार गर्न सकिएन।',
+    });
+  }
+});
+
+// 3f. Voice Command Intent Parser Endpoint (strictly user's own key or Owner/Admin)
 app.post('/api/gemini/voice-command', async (req, res) => {
   try {
     const body = req.body || {};
     const { transcript, activeContext, preferredLanguage } = body;
-    const creds = await resolveUserGeminiCredentials(req, body);
+    const creds = await resolveUserGeminiCredentials(req, body, false);
     const result = await parseVoiceCommandWithGemini({
       transcript: String(transcript || ''),
       preferredLanguage:

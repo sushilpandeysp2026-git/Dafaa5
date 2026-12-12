@@ -13,6 +13,7 @@ import type { SabdakoshEntry } from '../src/types.js';
 
 import { convertPreetiSegment, isLikelyPreetiText } from '../src/services/preetiToUnicode.js';
 import { parseSabdakoshInput } from '../src/utils/sabdakoshTextParser.js';
+import { dehydrateSabdakoshEntryForStorage } from '../src/utils/sabdakoshSearch.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -184,6 +185,9 @@ export default async function handler(req: any, res: any) {
       return res.status(200).json({
         success: true,
         ...data,
+        entries: Array.isArray(data.entries)
+          ? data.entries.map(dehydrateSabdakoshEntryForStorage)
+          : [],
       });
     }
 

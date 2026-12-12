@@ -285,6 +285,18 @@ export function parseApiErrorMessage(
       messageNe: 'यो Gemini API Key अमान्य छ वा मिलेन। कृपया सही Key जाँच गर्नुहोस्।',
     };
   }
+  if (
+    status === 503 ||
+    lower.includes('unavailable') ||
+    lower.includes('high demand') ||
+    lower.includes('overloaded')
+  ) {
+    return {
+      status: 503,
+      messageNe:
+        'Gemini AI सर्भरमा हाल अत्यधिक चाप (503 Temporary High Demand) छ। कृपया केही सेकेन्डपछि पुनः प्रयास गर्नुहोस्।',
+    };
+  }
   if (lower.includes('timeout') || lower.includes('aborted')) {
     return {
       status: 504,
@@ -293,7 +305,7 @@ export function parseApiErrorMessage(
   }
   return {
     status,
-    messageNe: `परीक्षण असफल भयो:${summaryTail}`,
+    messageNe: `Gemini अनुरोध पूरा हुन सकेन:${summaryTail}`,
   };
 }
 

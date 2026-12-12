@@ -334,7 +334,7 @@ export const TenColumnTable: React.FC<TenColumnTableProps> = ({
         key={rowKey}
         className={`hover:bg-indigo-50/60 transition-colors text-xs ${
           isSchedule ? 'bg-indigo-50/30' : 'bg-white'
-        }`}
+        } ${!shouldMerge ? 'cv-auto-row' : ''}`}
       >
         {/* Column 1: Folder ID */}
         {(!shouldMerge || spanInfo.isFirst) && (

@@ -22,7 +22,7 @@ import {
   RotateCcw,
   Eye,
   AlertCircle,
-  LogIn,
+  KeyRound,
 } from 'lucide-react';
 import { LegalRow, DocumentSummary, StoredDafaSummaryRecord } from '../types';
 import { generateMarkdownForDoc, toDeva, devaToNum, LegalMarkdownDoc } from '../utils/markdownUtils';
@@ -163,7 +163,8 @@ export const MarkdownPdfSyncView: React.FC<MarkdownPdfSyncViewProps> = ({
   const [readingTheme, setReadingTheme] = useState<'light' | 'dark' | 'sepia'>('light');
 
   // Sidebar / TOC & Strict Individual-PDF Smart Search state
-  const { isSignedIn, userApiKey, verifiedMeta, signInWithGoogle } = useUserGeminiKeySession();
+  const { hasPersonalKey, userApiKey, verifiedMeta, openKeySetupModal } = useUserGeminiKeySession();
+  const canUseGeminiAi = Boolean(isAdminOrOwner || hasPersonalKey);
   const [showToc, setShowToc] = useState<boolean>(true);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [submittedSearchQuery, setSubmittedSearchQuery] = useState<string>('');
@@ -465,7 +466,7 @@ export const MarkdownPdfSyncView: React.FC<MarkdownPdfSyncViewProps> = ({
       return;
     }
 
-    if (!isSignedIn || !activeDoc) return;
+    if (!canUseGeminiAi || !activeDoc) return;
 
     setAiSearchLoading(true);
     setAiSearchError('');
@@ -992,14 +993,14 @@ export const MarkdownPdfSyncView: React.FC<MarkdownPdfSyncViewProps> = ({
                 <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
                 <span>{aiSearchError}</span>
               </div>
-              {!isSignedIn && (
+              {!canUseGeminiAi && !isAdminOrOwner && (
                 <button
                   type="button"
-                  onClick={() => void signInWithGoogle()}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-900 text-white text-[11px] font-bold cursor-pointer"
+                  onClick={openKeySetupModal}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-700 text-white text-[11px] font-bold cursor-pointer"
                 >
-                  <LogIn className="w-3 h-3 text-emerald-400" />
-                  <span>Sign-In</span>
+                  <KeyRound className="w-3 h-3" />
+                  <span>Gemini Key राख्नुहोस्</span>
                 </button>
               )}
             </div>
@@ -1366,6 +1367,7 @@ export const MarkdownPdfSyncView: React.FC<MarkdownPdfSyncViewProps> = ({
                   onOpenOrdinancePdf={handleOpenOrdinancePdf}
                   suspended={suspended || miniPdfOpen}
                   allowDownload={isAdminOrOwner}
+                  isAdminOrOwner={isAdminOrOwner}
                   onNumPages={setTotalPdfPages}
                   onPageChange={setSyncedPage}
                   onHighlightMatch={setDualHighlightMatch}
@@ -1520,6 +1522,7 @@ export const MarkdownPdfSyncView: React.FC<MarkdownPdfSyncViewProps> = ({
               ordinanceAmendments={sectionAmendments}
               onOpenOrdinancePdf={handleOpenOrdinancePdf}
               allowDownload={isAdminOrOwner}
+              isAdminOrOwner={isAdminOrOwner}
               compact
               onNumPages={setTotalPdfPages}
               onPageChange={setSyncedPage}

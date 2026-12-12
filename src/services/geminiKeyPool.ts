@@ -382,10 +382,40 @@ export function mapGeminiErrorToHttp(
     };
   }
 
+  if (
+    status === 503 ||
+    msgIncludes(rawMessage, 'UNAVAILABLE') ||
+    lower.includes('high demand') ||
+    lower.includes('overloaded') ||
+    lower.includes('try again later')
+  ) {
+    return {
+      status: 503,
+      message:
+        'Gemini AI सर्भरमा हाल अत्यधिक चाप (503 High Demand) छ। कृपया केही सेकेन्डपछि पुनः प्रयास गर्नुहोस्।',
+    };
+  }
+
+  let cleanTail = rawMessage;
+  try {
+    const jIdx = rawMessage.indexOf('{');
+    if (jIdx >= 0) {
+      const parsed = JSON.parse(rawMessage.slice(jIdx));
+      const innerMsg = parsed?.error?.message || parsed?.message;
+      if (innerMsg) cleanTail = String(innerMsg);
+    }
+  } catch {
+    // keep rawMessage
+  }
+
   return {
     status: status >= 400 && status < 600 ? status : 500,
-    message: `सारांश तयार गर्न असफल भयो: ${rawMessage}`,
+    message: `Gemini AI अनुरोध पूरा हुन सकेन: ${cleanTail.slice(0, 220)}`,
   };
+}
+
+function msgIncludes(text: string, needle: string): boolean {
+  return text.includes(needle);
 }
 
 /**

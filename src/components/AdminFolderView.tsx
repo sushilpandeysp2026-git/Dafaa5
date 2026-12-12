@@ -78,6 +78,7 @@ import {
   normalizeBsIssueDate,
 } from '../utils/pdfUploadValidation';
 import { filterUnsyncedGithubDiffs } from '../utils/githubSyncStorage';
+import { AdminSyncParityCard } from './AdminSyncParityCard';
 
 export type AdminSubWindow = 'master-store' | 'new-version' | 'new-pdf';
 
@@ -1123,6 +1124,12 @@ export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
           </div>
           <FontSizeControls variant="dark" />
         </div>
+      </div>
+
+      {/* On-demand 3-Way Data Parity Check (Local/CDN Shards vs Turso vs GitHub vs Firestore) */}
+      <AdminSyncParityCard />
+
+      <div className="rounded-xl border border-amber-300/60 bg-slate-900 text-white p-3 shadow-sm">
 
         {/* 3 Sub-Window Switchers Inside Admin Folder */}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">

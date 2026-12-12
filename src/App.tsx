@@ -1,6 +1,5 @@
 import React, { useState, useMemo, useEffect, useCallback, useRef, Suspense, lazy, startTransition } from 'react';
 import {
-  getRedirectResult,
   onAuthStateChanged,
   signOut,
   User,
@@ -18,6 +17,7 @@ import {
   FloatingAiAssistantWidget,
   type VoiceActionPayload,
 } from './components/FloatingAiAssistantWidget';
+import { ErrorBoundary } from './components/ErrorBoundary';
 
 const JillaSamitiPurjaPrakriyaView = lazy(() =>
   import('./components/JillaSamitiPurjaPrakriyaView').then(m => ({
@@ -102,6 +102,7 @@ import { buildSectionSpokenNepali } from './utils/cleanSpokenNepali';
 import { groupPortalSearchMatchesByDocument } from './utils/localVoiceAssistant';
 import {
   clearClientAuthRole,
+  ensurePdfDafaShardLoaded,
   fetchAuthRoleFromServer,
   getLastAuthRoleError,
   listAllCachedDafaSummaries,
@@ -127,7 +128,16 @@ import {
 import { computeSummaryCoverage, toDevaDigits } from './utils/summaryCoverage';
 import { useAppBackNavigation } from './utils/useAppBackNavigation';
 import { safeFetchJson } from './utils/safeFetchJson';
-import { AUTH_ERROR_EVENT, signInWithGoogleUnified } from './utils/userGeminiKeySession';
+import {
+  AUTH_ERROR_EVENT,
+  consumePendingGoogleRedirectResult,
+  signInWithGoogleUnified,
+} from './utils/userGeminiKeySession';
+import {
+  clearInMemoryGoogleSession,
+  getActiveAuthUser,
+  subscribeActiveAuthUser,
+} from './utils/googleAuthSession';
 import {
   filterUnsyncedGithubDiffs,
   markGithubPdfSyncedInStorage,
@@ -905,52 +915,67 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
-    const unsub = onAuthStateChanged(auth, async user => {
+    const syncResolvedUser = async (user: User | null, autoOpenAdmin: boolean) => {
       if (!active) return;
-      setCurrentUser(user);
-      if (!user) {
-        clearClientAuthRole();
+      try {
+        setCurrentUser(user);
+        if (!user) {
+          clearClientAuthRole();
+        }
+        const role = user ? await fetchAuthRoleFromServer(user) : null;
+        const roleErr = user && !role ? getLastAuthRoleError() : '';
+        const authorized = Boolean(role?.isAdminOrOwner);
+        const ownerFlag = Boolean(role?.isOwner);
+        if (active) {
+          setIsOwner(ownerFlag);
+          setIsAdminOrOwner(authorized);
+          if (roleErr) {
+            setAuthErrorMessage(
+              `लगइन भयो (${user?.email || 'प्रयोगकर्ता'}), तर एडमिन/ओनर जाँच असफल भयो: ${roleErr}`
+            );
+          } else if (role) {
+            setAuthErrorMessage('');
+          }
+          if (role) {
+            setOwnerInfo({
+              ownerEmail: role.ownerEmail,
+              ownerUidConfigured: role.ownerUidConfigured,
+              ownerEmailHint: role.ownerEmailHint,
+              ownerSource: role.ownerSource,
+              githubRepo: role.githubRepo,
+              tursoConfigured: role.tursoConfigured,
+            });
+          } else {
+            setOwnerInfo({});
+          }
+          if (!authorized) {
+            setMasterHubOpen(false);
+            setOfficialMonitor(null);
+            setGithubDiffs([]);
+            knownPendingIdsRef.current = null;
+            knownOfficialIdsRef.current = null;
+            knownGithubIdsRef.current = null;
+            setActiveTab(prev => (prev === 'admin-folder' ? 'folder-1' : prev));
+          } else if (user) {
+            if (autoOpenAdmin) {
+              setActiveTab('admin-folder');
+            }
+            void checkOfficialSourcesNow(user, true);
+            void scanGithubNow(user, true);
+          }
+          void refreshSubmissionsAndApproved(user, authorized);
+        }
+      } catch {
+        // Ignore transient network failures inside auth state hydration
       }
-      const role = user ? await fetchAuthRoleFromServer(user) : null;
-      const roleErr = user && !role ? getLastAuthRoleError() : '';
-      const authorized = Boolean(role?.isAdminOrOwner);
-      const ownerFlag = Boolean(role?.isOwner);
-      if (active) {
-        setIsOwner(ownerFlag);
-        setIsAdminOrOwner(authorized);
-        if (roleErr) {
-          setAuthErrorMessage(
-            `लगइन भयो (${user?.email || 'प्रयोगकर्ता'}), तर एडमिन/ओनर जाँच असफल भयो: ${roleErr}`
-          );
-        } else if (role) {
-          setAuthErrorMessage('');
-        }
-        if (role) {
-          setOwnerInfo({
-            ownerEmail: role.ownerEmail,
-            ownerUidConfigured: role.ownerUidConfigured,
-            ownerEmailHint: role.ownerEmailHint,
-            ownerSource: role.ownerSource,
-            githubRepo: role.githubRepo,
-            tursoConfigured: role.tursoConfigured,
-          });
-        } else {
-          setOwnerInfo({});
-        }
-        if (!authorized) {
-          setMasterHubOpen(false);
-          setOfficialMonitor(null);
-          setGithubDiffs([]);
-          knownPendingIdsRef.current = null;
-          knownOfficialIdsRef.current = null;
-          knownGithubIdsRef.current = null;
-          setActiveTab(prev => (prev === 'admin-folder' ? 'folder-1' : prev));
-        } else if (user) {
-          void checkOfficialSourcesNow(user, true);
-          void scanGithubNow(user, true);
-        }
-        void refreshSubmissionsAndApproved(user, authorized);
-      }
+    };
+    const unsub = onAuthStateChanged(auth, async user => {
+      // Preserve an active in-memory direct Google OAuth session if Firebase emits null.
+      const effectiveUser = user || getActiveAuthUser();
+      await syncResolvedUser(effectiveUser, false);
+    });
+    const unsubDirectGoogle = subscribeActiveAuthUser(user => {
+      void syncResolvedUser(user, Boolean(user));
     });
     const onGlobalAuthError = (ev: Event) => {
       if (!active) return;
@@ -960,31 +985,49 @@ export default function App() {
       }
     };
     window.addEventListener(AUTH_ERROR_EVENT, onGlobalAuthError);
-    void getRedirectResult(auth)
-      .catch((err: any) => {
-        if (!active) return;
-        const code = String(err?.code || '');
-        const host = typeof window !== 'undefined' ? window.location.hostname : '';
-        if (code === 'auth/unauthorized-domain') {
-          setAuthErrorMessage(
-            `यो डोमेन (${host}) Firebase Authorized Domains मा थपिएको छैन। Firebase Console → Authentication → Settings → Authorized domains मा "${host}" थप्नुहोस्।`
-          );
-        } else if (code === 'auth/network-request-failed') {
-          setAuthErrorMessage(
-            'नेटवर्क ढिलो वा अवरुद्ध भएकोले Google Sign-In पूरा हुन सकेन (auth/network-request-failed)। कृपया इन्टरनेट जडान जाँच गरी पुनः प्रयास गर्नुहोस्।'
-          );
-        } else if (code && code !== 'auth/popup-closed-by-user') {
-          setAuthErrorMessage(
-            `Google Sign-In असफल भयो (${code}): ${err?.message || 'अज्ञात त्रुटि'}`
-          );
+    void consumePendingGoogleRedirectResult().catch((err: any) => {
+      if (!active) return;
+      const code = String(err?.code || '');
+      const host = typeof window !== 'undefined' ? window.location.hostname : '';
+      if (code === 'auth/unauthorized-domain') {
+        setAuthErrorMessage(
+          `यो डोमेन (${host}) Google Sign-In को Authorized Domains मा थपिएको छैन। Console मा "${host}" थप्नुहोस्।`
+        );
+      } else if (code === 'auth/network-request-failed') {
+        setAuthErrorMessage(
+          'नेटवर्क ढिलो वा अवरुद्ध भएकोले Google Sign-In पूरा हुन सकेन। कृपया इन्टरनेट जडान जाँच गरी पुनः प्रयास गर्नुहोस्।'
+        );
+      } else if (code && code !== 'auth/popup-closed-by-user') {
+        setAuthErrorMessage(
+          `Google Sign-In असफल भयो (${code}): ${err?.message || 'अज्ञात त्रुटि'}`
+        );
+      }
+    });
+    const onShardsHydrated = (ev: Event) => {
+      if (!active) return;
+      const detail = (ev as CustomEvent<{
+        pdfSummaries?: StoredPdfSummaryRecord[];
+        dafaSummaries?: StoredDafaSummaryRecord[];
+      }>).detail;
+      if (!detail) return;
+      startTransition(() => {
+        if (Array.isArray(detail.pdfSummaries) && detail.pdfSummaries.length > 0) {
+          setRawFirestorePdfSummaries(detail.pdfSummaries);
+        }
+        if (Array.isArray(detail.dafaSummaries) && detail.dafaSummaries.length > 0) {
+          setRawFirestoreDafaSummaries(detail.dafaSummaries);
         }
       });
+    };
+    window.addEventListener('nepal_legal_shards_hydrated_v1', onShardsHydrated);
     void refreshMasterStore();
     void refreshSubmissionsAndApproved(null, false);
     return () => {
       active = false;
       unsub();
+      unsubDirectGoogle();
       window.removeEventListener(AUTH_ERROR_EVENT, onGlobalAuthError);
+      window.removeEventListener('nepal_legal_shards_hydrated_v1', onShardsHydrated);
     };
   }, [refreshMasterStore]);
 
@@ -1041,15 +1084,18 @@ export default function App() {
       projectId: firebaseConfig.projectId,
     });
     if (signedUser) {
-      const role = await fetchAuthRoleFromServer(signedUser);
+      setCurrentUser(signedUser);
+      const role = await fetchAuthRoleFromServer(signedUser, true);
       const roleErr = !role ? getLastAuthRoleError() : '';
+      const authorized = Boolean(role?.isAdminOrOwner);
       setIsOwner(Boolean(role?.isOwner));
-      setIsAdminOrOwner(Boolean(role?.isAdminOrOwner));
+      setIsAdminOrOwner(authorized);
       if (roleErr) {
         setAuthErrorMessage(
           `लगइन भयो (${signedUser.email || 'प्रयोगकर्ता'}), तर एडमिन/ओनर जाँच असफल भयो: ${roleErr}`
         );
       } else if (role) {
+        setAuthErrorMessage('');
         setOwnerInfo({
           ownerEmail: role.ownerEmail,
           ownerUidConfigured: role.ownerUidConfigured,
@@ -1059,20 +1105,30 @@ export default function App() {
           tursoConfigured: role.tursoConfigured,
         });
       }
+      if (authorized) {
+        setActiveTab('admin-folder');
+        void checkOfficialSourcesNow(signedUser, true);
+        void scanGithubNow(signedUser, true);
+      }
+      void refreshSubmissionsAndApproved(signedUser, authorized);
     }
     return signedUser;
-  }, []);
+  }, [checkOfficialSourcesNow, refreshSubmissionsAndApproved, scanGithubNow]);
 
   const handleSignOut = useCallback(async (): Promise<void> => {
+    clearInMemoryGoogleSession();
     clearClientAuthRole();
+    setCurrentUser(null);
     setIsOwner(false);
     setIsAdminOrOwner(false);
     setOwnerInfo({});
-    await signOut(auth);
+    setMasterHubOpen(false);
+    setActiveTab(prev => (prev === 'admin-folder' ? 'folder-1' : prev));
+    await signOut(auth).catch(() => {});
   }, []);
 
   const handleRefreshAuthRole = useCallback(async (): Promise<void> => {
-    const u = auth.currentUser;
+    const u = getActiveAuthUser();
     if (!u) return;
     const role = await fetchAuthRoleFromServer(u, true);
     const roleErr = !role ? getLastAuthRoleError() : '';
@@ -1094,8 +1150,11 @@ export default function App() {
         tursoConfigured: role.tursoConfigured,
       });
     }
+    if (authorized) {
+      setActiveTab('admin-folder');
+    }
     void refreshSubmissionsAndApproved(u, authorized);
-  }, []);
+  }, [refreshSubmissionsAndApproved]);
 
   const pendingSubmissionsList = useMemo(
     () => submissions.filter(s => s.status === 'pending'),
@@ -1628,8 +1687,23 @@ export default function App() {
     }
   };
 
+  const warmPdfShardOnDemand = useCallback((pathOrName: string) => {
+    if (!pathOrName || pathOrName.startsWith('blob:')) return;
+    void ensurePdfDafaShardLoaded(pathOrName).then(shardItems => {
+      if (!shardItems || shardItems.length === 0) return;
+      startTransition(() => {
+        setRawFirestoreDafaSummaries(prev => {
+          const existing = new Set(prev.map(x => x.docId));
+          const fresh = shardItems.filter(x => x.docId && !existing.has(x.docId));
+          return fresh.length > 0 ? [...prev, ...fresh] : prev;
+        });
+      });
+    });
+  }, []);
+
   // Open PDF viewer at page (with optional section heading highlight)
   const handleOpenPdf = (path: string, page: string, highlightText?: string) => {
+    warmPdfShardOnDemand(path);
     const doc = documents.find(d => d.path === path);
     setCurrentPdfPath(path);
     setCurrentPdfName(doc ? doc.filename : path.split('/').pop() || 'कागजात.pdf');
@@ -1669,6 +1743,7 @@ export default function App() {
 
   // Switch to All Docs table with specific doc filtered
   const handleSelectDocFromDirectory = (filename: string) => {
+    warmPdfShardOnDemand(filename);
     setSelectedDocFilter(filename);
     switchTab('all');
   };
@@ -1688,6 +1763,7 @@ export default function App() {
 
   // Open Gemini PDF Summary modal
   const handleOpenPdfSummary = (docPath: string, page: string = '') => {
+    warmPdfShardOnDemand(docPath);
     setSummaryDocPath(docPath);
     setSummaryPage(page);
     setPdfSummaryOpen(true);
@@ -2114,6 +2190,7 @@ export default function App() {
       >
         {/* Global Instant Dafa/Anusuchi-to-PDF Quick Finder */}
         <QuickFinderBar
+          isAdminOrOwner={isAdminOrOwner}
           allRows={allRows}
           documents={documents}
           cachedDafaMap={cachedDafaMap}
@@ -2379,6 +2456,7 @@ export default function App() {
         {activeTab === 'compare' && (
           <Suspense fallback={<LazyViewFallback />}>
             <CompareView
+              isAdminOrOwner={isAdminOrOwner}
               documents={documents}
               allRows={allRows}
               cachedDafaMap={cachedDafaMap}
@@ -2534,6 +2612,7 @@ export default function App() {
 
       {/* Embedded PDF Page Verifier Modal */}
       {pdfViewerOpen && (
+        <ErrorBoundary sectionLabel="PDF दर्शक" onReset={() => setPdfViewerOpen(false)}>
         <Suspense fallback={null}>
           <PdfViewerModal
             isOpen={true}
@@ -2560,10 +2639,12 @@ export default function App() {
             }}
           />
         </Suspense>
+        </ErrorBoundary>
       )}
 
       {/* Gemini AI PDF Summary Modal */}
       {pdfSummaryOpen && (
+        <ErrorBoundary sectionLabel="दस्तावेज सारांश" onReset={() => setPdfSummaryOpen(false)}>
         <Suspense fallback={null}>
           <PdfSummaryModal
             isOpen={true}
@@ -2596,10 +2677,12 @@ export default function App() {
             }}
           />
         </Suspense>
+        </ErrorBoundary>
       )}
 
       {/* Master Summary Store & Batch Generator Hub (Owner/Admin only) */}
       {isAdminOrOwner && masterHubOpen && (
+        <ErrorBoundary sectionLabel="मास्टर सारांश केन्द्र" onReset={() => setMasterHubOpen(false)}>
         <Suspense fallback={null}>
           <MasterSummaryHubModal
             isOpen={true}
@@ -2631,6 +2714,7 @@ export default function App() {
             onOpenExternalAiModal={handleOpenExternalAiModal}
           />
         </Suspense>
+        </ErrorBoundary>
       )}
 
       {/* Privacy Policy & Terms of Use Modals */}
@@ -2685,6 +2769,7 @@ export default function App() {
         <Suspense fallback={null}>
           <LegalReportAndAnalyzerModal
             isOpen={true}
+            isAdminOrOwner={isAdminOrOwner}
             onClose={() => {
               setReportToolsOpen(false);
               notifyUiClose('report-tools');
@@ -2701,6 +2786,7 @@ export default function App() {
 
       {/* Multi-turn Legal Chatbot & Local/Google Search Drawer */}
       {(chatOpen || chatHasOpened) && (
+        <ErrorBoundary sectionLabel="कानुनी सहायक च्याट" onReset={() => setChatOpen(false)}>
         <Suspense fallback={null}>
           <LegalChatbotDrawer
             isOpen={chatOpen}
@@ -2720,6 +2806,7 @@ export default function App() {
             cachedPdfSummaries={cachedPdfSummaries}
           />
         </Suspense>
+        </ErrorBoundary>
       )}
 
       {/* Draggable, Non-Deletable Floating Legal Assistant Widget */}

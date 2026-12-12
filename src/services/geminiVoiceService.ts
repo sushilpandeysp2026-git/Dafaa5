@@ -81,7 +81,7 @@ export interface TranscribeResult {
 }
 
 const MISSING_USER_KEY_ERR =
-  'कृपया आवाज सहायक प्रयोग गर्न पहिले Google Sign-In गर्नुहोस्।';
+  'सर्भरमा Gemini AI आवाज सेवा हाल व्यस्त छ वा Key उपलब्ध छैन।';
 
 function resolveVoiceCredentials(userApiKey?: string, allowServerKey = true): {
   userKey: string;
@@ -428,8 +428,8 @@ export async function generateSpeechTtsWithGemini(
 
   const defaultStyle =
     detectedLang === 'ne'
-      ? 'Warm, deep baritone Nepali male documentary narrator; fluent Kathmandu pronunciation with natural Devanagari phrasing, calm authoritative documentary cadence, smooth pauses on commas, crisp clarity without robotic breaks'
-      : 'Warm, deep baritone male documentary narrator; calm authoritative broadcast cadence, crisp natural pronunciation';
+      ? 'BBC Nepali documentary deep baritone male narrator; fluent Kathmandu Pahadi Nepali pronunciation with warm natural Devanagari phrasing, calm authoritative broadcast cadence, smooth pauses on commas, crisp clarity without robotic breaks'
+      : 'BBC World Service documentary deep baritone male narrator; calm authoritative British broadcast cadence, crisp natural pronunciation';
 
   const style = options?.style || defaultStyle;
   // Default to low-latency gemini-3.8-flash-lite-tts unless flagship voice design is explicitly requested
@@ -441,7 +441,7 @@ export async function generateSpeechTtsWithGemini(
       preferredVertexai: options?.preferredVertexai,
       allowServerKey: options?.allowServerKey ?? true,
       modelHint: preferFlagshipVoiceDesign ? 'gemini-3.8-flash-tts' : 'gemini-3.8-flash-lite-tts',
-      timeoutMs: 14_000,
+      timeoutMs: 12_000,
       // speechMetadata & speechConfig require v1beta on @google/genai >= 3.0.0
       apiVersion: 'v1beta',
     },
@@ -450,6 +450,7 @@ export async function generateSpeechTtsWithGemini(
         ? [
             { model: options.ttsModel, voice: voiceName, useSpeechMetadata: true },
             { model: options.ttsModel, voice: 'Charon', useSpeechMetadata: true },
+            { model: options.ttsModel, voice: 'Orus', useSpeechMetadata: true },
             { model: options.ttsModel, voice: 'Charon', useSpeechMetadata: false },
           ]
         : preferFlagshipVoiceDesign
@@ -457,12 +458,13 @@ export async function generateSpeechTtsWithGemini(
             { model: 'gemini-3.8-flash-tts', voice: voiceName, useSpeechMetadata: true },
             { model: 'gemini-3.8-flash-lite-tts', voice: voiceName, useSpeechMetadata: true },
             { model: 'gemini-3.8-flash-lite-tts', voice: 'Charon', useSpeechMetadata: true },
-            { model: 'gemini-3.8-flash-lite-tts', voice: 'Charon', useSpeechMetadata: false },
+            { model: 'gemini-3.8-flash-lite-tts', voice: 'Orus', useSpeechMetadata: false },
           ]
         : [
             { model: 'gemini-3.8-flash-lite-tts', voice: voiceName, useSpeechMetadata: true },
             { model: 'gemini-3.8-flash-lite-tts', voice: 'Charon', useSpeechMetadata: true },
-            { model: 'gemini-3.8-flash-lite-tts', voice: voiceName, useSpeechMetadata: false },
+            { model: 'gemini-3.8-flash-lite-tts', voice: 'Orus', useSpeechMetadata: true },
+            { model: 'gemini-3.8-flash-lite-tts', voice: 'Charon', useSpeechMetadata: false },
             { model: 'gemini-3.8-flash-tts', voice: 'Charon', useSpeechMetadata: true },
           ];
 

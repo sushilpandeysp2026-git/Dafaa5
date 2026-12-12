@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   X, Copy, Check, ExternalLink, ShieldCheck, ChevronLeft, ChevronRight,
-  FileText, Folder, BookOpen, Sparkles, Database, RefreshCw, ArrowRight, LogIn, MessageSquareText,
+  FileText, Folder, BookOpen, Sparkles, Database, RefreshCw, ArrowRight, KeyRound, LogIn, MessageSquareText,
   GitCompare, Trash2
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
@@ -89,10 +89,10 @@ export const TenColumnModal: React.FC<TenColumnModalProps> = ({
   onAskInChat,
 }) => {
   const {
-    isSignedIn,
     userApiKey,
+    hasPersonalKey,
     verifiedMeta,
-    signInWithGoogle,
+    openKeySetupModal,
   } = useUserGeminiKeySession();
   const [copied, setCopied] = useState(false);
   const [dafaSummary, setDafaSummary] = useState<DafaSummaryItem | null>(null);
@@ -172,9 +172,12 @@ export const TenColumnModal: React.FC<TenColumnModalProps> = ({
     currentUser && (isAdminOrOwner || isCurrentUserAdminOrOwner(currentUser.uid))
   );
 
+  const canUseGeminiAi = Boolean(canWriteMasterStore || hasPersonalKey);
+
   const handleGenerateDafaSummary = async () => {
-    if (!isSignedIn && !canWriteMasterStore) {
-      setDafaError('नयाँ दफा सारांश तयार गर्न वा ताजा पार्न Google बाट Sign-In गर्नुहोस्।');
+    if (!canUseGeminiAi) {
+      setDafaError('नयाँ दफा सारांश तयार गर्न कृपया आफ्नो व्यक्तिगत Gemini API Key राख्नुहोस् (Sign-In बिना नै चल्छ)।');
+      openKeySetupModal();
       return;
     }
 
@@ -190,12 +193,8 @@ export const TenColumnModal: React.FC<TenColumnModalProps> = ({
           mode: 'full',
           items: [{ docId: dafaDocId, row }],
           userApiKey: userApiKey || undefined,
-          ...(isSignedIn
-            ? {
-                preferredModel: verifiedMeta.model,
-                preferredVertexai: verifiedMeta.vertexai,
-              }
-            : {}),
+          preferredModel: verifiedMeta.model,
+          preferredVertexai: verifiedMeta.vertexai,
         }),
       });
       if (!ok || !data.success || !Array.isArray(data.results) || data.results.length === 0) {
@@ -230,8 +229,9 @@ export const TenColumnModal: React.FC<TenColumnModalProps> = ({
   };
 
   const handleGenerateUpdafaSummary = async () => {
-    if (!isSignedIn && !canWriteMasterStore) {
-      setDafaError('उपदफा सारांश तयार गर्न Google बाट Sign-In गर्नुहोस्।');
+    if (!canUseGeminiAi) {
+      setDafaError('उपदफा सारांश तयार गर्न कृपया आफ्नो व्यक्तिगत Gemini API Key राख्नुहोस्।');
+      openKeySetupModal();
       return;
     }
 
@@ -247,12 +247,8 @@ export const TenColumnModal: React.FC<TenColumnModalProps> = ({
           mode: 'updafa',
           items: [{ docId: dafaDocId, row }],
           userApiKey: userApiKey || undefined,
-          ...(isSignedIn
-            ? {
-                preferredModel: verifiedMeta.model,
-                preferredVertexai: verifiedMeta.vertexai,
-              }
-            : {}),
+          preferredModel: verifiedMeta.model,
+          preferredVertexai: verifiedMeta.vertexai,
         }),
       });
       if (!ok || !data.success || !Array.isArray(data.results) || data.results.length === 0) {
@@ -858,19 +854,19 @@ export const TenColumnModal: React.FC<TenColumnModalProps> = ({
               </div>
             )}
 
-            {!isSignedIn && !canWriteMasterStore && (!dafaSummary || !updafaReady) && (
+            {!canUseGeminiAi && (!dafaSummary || !updafaReady) && (
               <div className="mb-2.5 rounded-lg bg-white border border-indigo-200 p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
                 <span className="inline-flex items-center gap-1.5 text-slate-700 text-[11px]">
-                  <LogIn className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
-                  <span>बाँकी दफा वा उपदफा सारांश AI बाट तयार गर्न मात्र Google Sign-In आवश्यक छ (सेभ भएका सारांश स्वतः देखिन्छन्)।</span>
+                  <KeyRound className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                  <span>बाँकी दफा वा उपदफा सारांश AI बाट तयार गर्न मात्र व्यक्तिगत Gemini API Key आवश्यक छ (सेभ भएका सारांश स्वतः देखिन्छन्)।</span>
                 </span>
                 <button
                   type="button"
-                  onClick={() => void signInWithGoogle()}
+                  onClick={() => openKeySetupModal()}
                   className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-slate-900 hover:bg-slate-800 text-white font-bold text-[11px] cursor-pointer"
                 >
-                  <LogIn className="w-3 h-3 text-emerald-400" />
-                  <span>Google Sign-In</span>
+                  <KeyRound className="w-3 h-3 text-amber-300" />
+                  <span>Key राख्नुहोस्</span>
                 </button>
               </div>
             )}

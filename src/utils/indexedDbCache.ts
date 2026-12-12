@@ -7,11 +7,16 @@ export interface CachedCollectionPayload<T> {
   fetchedAt: number;
 }
 
+// Reuse a single IndexedDB connection across reads/writes to cut open latency and RAM churn.
+let sharedDbPromise: Promise<IDBDatabase | null> | null = null;
+
 function openCacheDb(): Promise<IDBDatabase | null> {
   if (typeof window === 'undefined' || !('indexedDB' in window)) {
     return Promise.resolve(null);
   }
-  return new Promise(resolve => {
+  if (sharedDbPromise) return sharedDbPromise;
+
+  sharedDbPromise = new Promise(resolve => {
     try {
       const req = window.indexedDB.open(DB_NAME, DB_VERSION);
       req.onupgradeneeded = () => {
@@ -20,13 +25,35 @@ function openCacheDb(): Promise<IDBDatabase | null> {
           db.createObjectStore(STORE_NAME);
         }
       };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
-      req.onblocked = () => resolve(null);
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onversionchange = () => {
+          try {
+            db.close();
+          } catch {
+            // ignore
+          }
+          sharedDbPromise = null;
+        };
+        db.onclose = () => {
+          sharedDbPromise = null;
+        };
+        resolve(db);
+      };
+      req.onerror = () => {
+        sharedDbPromise = null;
+        resolve(null);
+      };
+      req.onblocked = () => {
+        sharedDbPromise = null;
+        resolve(null);
+      };
     } catch {
+      sharedDbPromise = null;
       resolve(null);
     }
   });
+  return sharedDbPromise;
 }
 
 export async function idbGet<T>(key: string): Promise<T | null> {
@@ -40,6 +67,7 @@ export async function idbGet<T>(key: string): Promise<T | null> {
       req.onsuccess = () => resolve((req.result as T) ?? null);
       req.onerror = () => resolve(null);
     } catch {
+      sharedDbPromise = null;
       resolve(null);
     }
   });
@@ -57,6 +85,25 @@ export async function idbSet<T>(key: string, value: T): Promise<void> {
       tx.onerror = () => resolve();
       tx.onabort = () => resolve();
     } catch {
+      sharedDbPromise = null;
+      resolve();
+    }
+  });
+}
+
+export async function idbDelete(key: string): Promise<void> {
+  const db = await openCacheDb();
+  if (!db) return;
+  return new Promise(resolve => {
+    try {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      store.delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    } catch {
+      sharedDbPromise = null;
       resolve();
     }
   });

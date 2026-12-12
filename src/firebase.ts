@@ -1,7 +1,6 @@
 import { getApps, initializeApp } from 'firebase/app';
 import {
   browserLocalPersistence,
-  browserPopupRedirectResolver,
   browserSessionPersistence,
   getAuth,
   GoogleAuthProvider,
@@ -48,7 +47,6 @@ function createAuthInstance(): Auth {
         browserLocalPersistence,
         browserSessionPersistence,
       ],
-      popupRedirectResolver: browserPopupRedirectResolver,
     });
   } catch {
     return getAuth(app);

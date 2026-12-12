@@ -21,6 +21,7 @@ import {
   Trash2,
   ArrowRight,
   ExternalLink,
+  KeyRound,
 } from 'lucide-react';
 import type {
   DocumentSummary,
@@ -107,6 +108,7 @@ export interface LegalToolInitialSeed {
 
 interface LegalReportAndAnalyzerModalProps {
   isOpen: boolean;
+  isAdminOrOwner?: boolean;
   onClose: () => void;
   allRows: LegalRow[];
   documents: DocumentSummary[];
@@ -196,13 +198,27 @@ function escapeHtml(s: string): string {
 
 export const LegalReportAndAnalyzerModal: React.FC<LegalReportAndAnalyzerModalProps> = ({
   isOpen,
+  isAdminOrOwner = false,
   onClose,
   allRows,
   cachedDafaMap,
   onOpenPdf,
   initialSeed,
 }) => {
-  const { userApiKey, verifiedMeta } = useUserGeminiKeySession();
+  const {
+    hasPersonalKey,
+    userApiKey,
+    keyHint,
+    keyStatus,
+    verifiedMeta,
+    savePersonalApiKey,
+    clearPersonalApiKey,
+  } = useUserGeminiKeySession();
+  const canUseGeminiAi = Boolean(isAdminOrOwner || hasPersonalKey);
+
+  const [showKeyBox, setShowKeyBox] = useState(false);
+  const [keyInput, setKeyInput] = useState('');
+  const [keyMsg, setKeyMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const [activeTab, setActiveTab] = useState<LegalToolTab>('analyze');
 
@@ -348,6 +364,7 @@ export const LegalReportAndAnalyzerModal: React.FC<LegalReportAndAnalyzerModalPr
       text: textToRead,
       language: 'ne',
       userApiKey: userApiKey || undefined,
+      
       onStatus: st => {
         if (st === 'idle' && !speakCancelRef.current) {
           setSpeakingTag(null);
@@ -362,6 +379,11 @@ export const LegalReportAndAnalyzerModal: React.FC<LegalReportAndAnalyzerModalPr
 
   const handleRunAnalyze = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canUseGeminiAi) {
+      setShowKeyBox(true);
+      setAnalyzeError('कागजात र फोटो AI विश्लेषण गर्न पहिले माथि आफ्नो व्यक्तिगत Gemini API Key राख्नुहोस्।');
+      return;
+    }
     if (!selectedFile && !pastedDocText.trim()) {
       setAnalyzeError('कृपया PDF, फोटो/स्क्यान वा कानुनी पाठ छान्नुहोस्/पेस्ट गर्नुहोस्।');
       return;
@@ -424,6 +446,11 @@ export const LegalReportAndAnalyzerModal: React.FC<LegalReportAndAnalyzerModalPr
 
   const handleGenerateReport = async (e?: React.FormEvent, overrideTopic?: string, overrideNotes?: string) => {
     if (e) e.preventDefault();
+    if (!canUseGeminiAi) {
+      setShowKeyBox(true);
+      setReportError('AI बाट रिपोर्ट तयार गर्न पहिले माथि आफ्नो व्यक्तिगत Gemini API Key राख्नुहोस्।');
+      return;
+    }
     const topicVal = (overrideTopic ?? reportTopic).trim();
     const notesVal = (overrideNotes ?? factsOrNotes).trim();
     if (!topicVal) {
@@ -579,12 +606,27 @@ export const LegalReportAndAnalyzerModal: React.FC<LegalReportAndAnalyzerModalPr
                 AI कानुनी विश्लेषक र रिपोर्ट केन्द्र
               </h2>
               <p className="text-[11px] text-slate-300 truncate">
-                निःशुल्क मोड (Gemini 4 Hydrogen + स्थानीय पोर्टल इञ्जिन) · फाइल जाँच, दफा पहिचान, पठन र रिपोर्ट निर्माण
+                {canUseGeminiAi
+                  ? `${isAdminOrOwner ? 'Owner AI मोड' : `व्यक्तिगत Key (${keyHint || 'सक्रिय'})`} · फाइल जाँच, दफा पहिचान, पठन र रिपोर्ट निर्माण`
+                  : 'क्रस-चेक निःशुल्क चल्छ · AI विश्लेषण / बाह्य इन्टरनेटका लागि व्यक्तिगत Gemini Key राख्नुहोस्'}
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            {!isAdminOrOwner && (
+              <button
+                type="button"
+                onClick={() => {
+                  setKeyMsg(null);
+                  setShowKeyBox(v => !v);
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-bold cursor-pointer"
+              >
+                <KeyRound className="w-3.5 h-3.5" />
+                <span>{hasPersonalKey ? 'मेरो Key' : 'Gemini Key राख्नुहोस्'}</span>
+              </button>
+            )}
             <VoiceSpeedLockControls variant="dark" compact />
             <FontSizeControls variant="dark" className="hidden sm:inline-flex" />
             <button
@@ -597,6 +639,86 @@ export const LegalReportAndAnalyzerModal: React.FC<LegalReportAndAnalyzerModalPr
             </button>
           </div>
         </div>
+
+        {/* Inline Personal Gemini API Key Bar */}
+        {!isAdminOrOwner && (showKeyBox || (useGoogleSearch && !hasPersonalKey)) && (
+          <div className="bg-emerald-50 border-b border-emerald-200 px-4 py-2.5 space-y-1.5 text-xs shrink-0">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 font-bold text-emerald-950">
+                <KeyRound className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                <span>AI फाइल विश्लेषण, रिपोर्ट र बाह्य इन्टरनेट खोजका लागि आफ्नै Gemini API Key राख्नुहोस्</span>
+              </span>
+              <div className="flex items-center gap-2">
+                <a
+                  href="https://aistudio.google.com/api-keys"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 font-bold text-indigo-700 hover:underline text-[11px]"
+                >
+                  <span>Key लिनुहोस्</span>
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+                <button
+                  type="button"
+                  onClick={() => setShowKeyBox(false)}
+                  className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+              <input
+                type="password"
+                value={keyInput}
+                onChange={e => setKeyInput(e.target.value)}
+                placeholder="आफ्नो Gemini API Key (AIza...) यहाँ Paste गर्नुहोस्"
+                className="flex-1 px-3 py-1.5 rounded-lg border border-emerald-300 bg-white text-slate-900 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-emerald-500"
+              />
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={keyStatus === 'checking' || !keyInput.trim()}
+                  onClick={async () => {
+                    setKeyMsg(null);
+                    const res = await savePersonalApiKey(keyInput);
+                    if (res.ok) {
+                      setKeyInput('');
+                      setKeyMsg({ type: 'ok', text: res.message });
+                      setAnalyzeError('');
+                      setReportError('');
+                      setShowKeyBox(false);
+                    } else {
+                      setKeyMsg({ type: 'err', text: res.message });
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-300 text-white font-bold text-xs cursor-pointer shrink-0"
+                >
+                  {keyStatus === 'checking' && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>सेभ र सक्रिय</span>
+                </button>
+                {hasPersonalKey && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await clearPersonalApiKey();
+                      setKeyMsg({ type: 'ok', text: 'व्यक्तिगत Key हटाइयो।' });
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-rose-200 text-rose-700 hover:bg-rose-50 font-semibold text-xs cursor-pointer shrink-0"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>हटाऊ</span>
+                  </button>
+                )}
+              </div>
+            </div>
+            {keyMsg && (
+              <div className={`text-[11px] font-semibold ${keyMsg.type === 'ok' ? 'text-emerald-800' : 'text-rose-700'}`}>
+                {keyMsg.text}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Clean 3-Tab Switcher */}
         <div className="bg-slate-100 border-b border-slate-200 px-3 py-2 flex flex-wrap gap-1.5 shrink-0">
@@ -1029,7 +1151,17 @@ export const LegalReportAndAnalyzerModal: React.FC<LegalReportAndAnalyzerModalPr
                     <input
                       type="checkbox"
                       checked={useGoogleSearch}
-                      onChange={e => setUseGoogleSearch(e.target.checked)}
+                      onChange={e => {
+                        const checked = e.target.checked;
+                        setUseGoogleSearch(checked);
+                        if (checked && !canUseGeminiAi) {
+                          setShowKeyBox(true);
+                          setKeyMsg({
+                            type: 'err',
+                            text: 'बाह्य इन्टरनेट स्रोत सहित रिपोर्ट तयार गर्न कृपया आफ्नो व्यक्तिगत Gemini API Key राख्नुहोस्।',
+                          });
+                        }
+                      }}
                       className="rounded text-emerald-600"
                     />
                     <Globe className="w-3.5 h-3.5 text-emerald-700" />

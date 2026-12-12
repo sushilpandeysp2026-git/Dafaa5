@@ -1,4 +1,4 @@
-import { auth } from '../firebase';
+import { getActiveAuthBearerToken } from './googleAuthSession';
 
 export interface SafeFetchResult<T = any> {
   ok: boolean;
@@ -12,19 +12,31 @@ export async function safeFetchJson<T = any>(
 ): Promise<SafeFetchResult<T>> {
   let effectiveInit = init;
 
-  if (url.startsWith('/api/') && auth.currentUser) {
+  const headers = new Headers(init?.headers || {});
+  let headersChanged = false;
+
+  if (typeof init?.body === 'string' && !headers.has('Content-Type')) {
+    const trimmedBody = init.body.trim();
+    if (trimmedBody.startsWith('{') || trimmedBody.startsWith('[')) {
+      headers.set('Content-Type', 'application/json');
+      headersChanged = true;
+    }
+  }
+
+  if (url.startsWith('/api/') && !headers.has('Authorization')) {
     try {
-      const headers = new Headers(init?.headers || {});
-      if (!headers.has('Authorization')) {
-        const token = await auth.currentUser.getIdToken();
-        if (token) {
-          headers.set('Authorization', `Bearer ${token}`);
-          effectiveInit = { ...(init || {}), headers };
-        }
+      const token = await getActiveAuthBearerToken();
+      if (token) {
+        headers.set('Authorization', `Bearer ${token}`);
+        headersChanged = true;
       }
     } catch {
       // proceed without auth header if token lookup fails
     }
+  }
+
+  if (headersChanged) {
+    effectiveInit = { ...(init || {}), headers };
   }
 
   const maxAttempts = 3;

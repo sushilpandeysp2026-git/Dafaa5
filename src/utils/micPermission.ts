@@ -51,6 +51,19 @@ export function clearMicPermissionMarker(): void {
   }
 }
 
+export function markMicPermissionDenied(): void {
+  // Keep as prompt instead of permanently locked 'denied' so subsequent mic taps can re-prompt the browser
+  livePermissionState = 'prompt';
+  clearMicPermissionMarker();
+}
+
+export function isMicBlockedOrDeniedSync(): boolean {
+  if (typeof window !== 'undefined' && !window.isSecureContext) {
+    return true;
+  }
+  return false;
+}
+
 export function hasGrantedMicPermission(): boolean {
   if (livePermissionState === 'denied') return false;
   if (livePermissionState === 'granted') return true;
@@ -129,15 +142,75 @@ export async function ensureMicPermissionGranted(interactive = true): Promise<bo
   }
 }
 
+let browserVerifiedGranted = false;
+
+export function getLiveMicPermissionStateSync(): MicPermissionState {
+  if (browserVerifiedGranted) return 'granted';
+  return livePermissionState;
+}
+
+export async function diagnoseMicBlockReason(): Promise<
+  'iframe_blocked' | 'browser_denied' | 'insecure_context' | 'unsupported' | 'prompt' | 'granted'
+> {
+  if (typeof window !== 'undefined' && !window.isSecureContext) {
+    return 'insecure_context';
+  }
+  if (typeof document !== 'undefined') {
+    try {
+      const policy = (document as any).permissionsPolicy || (document as any).featurePolicy;
+      if (policy && typeof policy.allowsFeature === 'function') {
+        if (policy.allowsFeature('microphone') === false) {
+          return 'iframe_blocked';
+        }
+      }
+    } catch {
+      // ignore policy check error
+    }
+  }
+  if (
+    typeof navigator === 'undefined' ||
+    !navigator.mediaDevices ||
+    typeof navigator.mediaDevices.getUserMedia !== 'function'
+  ) {
+    return 'unsupported';
+  }
+  if (navigator.permissions && typeof navigator.permissions.query === 'function') {
+    try {
+      const status = await navigator.permissions.query({ name: 'microphone' as PermissionName });
+      if (status?.state === 'denied') return 'browser_denied';
+      if (status?.state === 'granted') {
+        browserVerifiedGranted = true;
+        return 'granted';
+      }
+      if (status?.state === 'prompt') return 'prompt';
+    } catch {
+      // ignore on browsers without permissions.query support
+    }
+  }
+  return 'browser_denied';
+}
+
+/**
+ * Synchronously triggers the browser's native microphone permission dialog
+ * inside a direct user click/tap handler (zero prior awaits or permission queries).
+ */
+export function triggerInstantMicPermissionPrompt(): Promise<MediaStream> {
+  if (
+    typeof navigator === 'undefined' ||
+    !navigator.mediaDevices ||
+    typeof navigator.mediaDevices.getUserMedia !== 'function'
+  ) {
+    return Promise.reject(Object.assign(new Error('MICROPHONE_UNSUPPORTED'), { name: 'NotSupportedError' }));
+  }
+  return navigator.mediaDevices.getUserMedia({ audio: true });
+}
+
 export function subscribeMicPermissionState(callback: (granted: boolean) => void): () => void {
   if (typeof window === 'undefined') return () => {};
   const handler = () => {
     callback(hasGrantedMicPermission());
   };
   window.addEventListener(MIC_PERMISSION_EVENT, handler);
-  void syncMicPermissionStatus().then(() => {
-    callback(hasGrantedMicPermission());
-  });
   return () => {
     window.removeEventListener(MIC_PERMISSION_EVENT, handler);
   };
