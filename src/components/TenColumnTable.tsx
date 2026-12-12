@@ -36,6 +36,7 @@ import {
   getCachedCanonicalDafaLookupIndex,
 } from '../utils/summaryDocIds';
 import { hasCleanUpdafaSummary } from '../utils/summarySanitizer';
+import { getCanonicalLegalRowKey } from '../utils/localSemanticBrain';
 
 interface TenColumnTableProps {
   rows: LegalRow[];
@@ -50,6 +51,8 @@ interface TenColumnTableProps {
   onExportExcel: (filteredRows: LegalRow[]) => void;
   onExportCsv: (filteredRows: LegalRow[]) => void;
   isAdminOrOwner?: boolean;
+  highlightedRowKey?: string;
+  highlightedRowSeq?: number;
 }
 
 // Compute row spans for consecutive rows with identical folder_id, folder_name, subfolder_id, subfolder_name, and pdf_name
@@ -89,6 +92,8 @@ export const TenColumnTable: React.FC<TenColumnTableProps> = ({
   onExportExcel,
   onExportCsv,
   isAdminOrOwner = false,
+  highlightedRowKey,
+  highlightedRowSeq,
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [submittedSearchTerm, setSubmittedSearchTerm] = useState('');
@@ -121,6 +126,52 @@ export const TenColumnTable: React.FC<TenColumnTableProps> = ({
       setPage(1);
     }
   }, [selectedDocFilter]);
+
+  // Automatically reveal, paginate/uncollapse, and scroll to voice-matched row
+  React.useEffect(() => {
+    if (!highlightedRowKey) return;
+    const targetRow = rows.find(r => getCanonicalLegalRowKey(r) === highlightedRowKey);
+    if (!targetRow) return;
+
+    setFolderFilter('all');
+    setDocFilter('all');
+    setTypeFilter('all');
+    setSearchTerm('');
+    setSubmittedSearchTerm('');
+    setCollapsedFolders(prev => {
+      if (!prev[targetRow.folder_name]) return prev;
+      return { ...prev, [targetRow.folder_name]: false };
+    });
+
+    if (viewMode === 'flat-paginated') {
+      const sorted = [...rows].sort(compareLegalRows);
+      const idx = sorted.findIndex(r => getCanonicalLegalRowKey(r) === highlightedRowKey);
+      if (idx >= 0) {
+        setPage(Math.floor(idx / pageSize) + 1);
+      }
+    }
+
+    const timerId = window.setTimeout(() => {
+      let el: Element | null = null;
+      if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+        el = document.querySelector(`tr[data-voice-row-key="${CSS.escape(highlightedRowKey)}"]`);
+      }
+      if (!el) {
+        const candidates = document.querySelectorAll('tr[data-voice-row-key]');
+        for (const cand of candidates) {
+          if (cand.getAttribute('data-voice-row-key') === highlightedRowKey) {
+            el = cand;
+            break;
+          }
+        }
+      }
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }, 100);
+
+    return () => window.clearTimeout(timerId);
+  }, [highlightedRowKey, highlightedRowSeq, rows, viewMode, pageSize]);
 
   // Serial sorting for folders (१, २, ३, ४, ५, ८, ९, १०, ११, १२)
   const sortedFolders = useMemo(() => {
@@ -328,12 +379,19 @@ export const TenColumnTable: React.FC<TenColumnTableProps> = ({
     const displayTitlePage = getDisplaySectionPage(r);
     const displayAnusuchiId = formatAnusuchiIdOnly(r.anusuchi_id);
     const displayAnusuchiTitle = formatAnusuchiTitleClean(r.anusuchi_title);
+    const rowCanonKey = getCanonicalLegalRowKey(r);
+    const isVoiceHighlighted = Boolean(highlightedRowKey && rowCanonKey === highlightedRowKey);
 
     return (
       <tr
         key={rowKey}
-        className={`hover:bg-indigo-50/60 transition-colors text-xs ${
-          isSchedule ? 'bg-indigo-50/30' : 'bg-white'
+        data-voice-row-key={rowCanonKey}
+        className={`transition-colors text-xs ${
+          isVoiceHighlighted
+            ? 'bg-amber-100/95 ring-2 ring-inset ring-amber-500 shadow-sm'
+            : isSchedule
+            ? 'bg-indigo-50/30 hover:bg-indigo-50/60'
+            : 'bg-white hover:bg-indigo-50/60'
         } ${!shouldMerge ? 'cv-auto-row' : ''}`}
       >
         {/* Column 1: Folder ID */}

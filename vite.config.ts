@@ -111,10 +111,33 @@ function copyRepoDataToPublicPlugin(): Plugin {
 export default defineConfig(() => {
   return {
     plugins: [copyRepoDataToPublicPlugin(), react(), tailwindcss()],
+    worker: {
+      format: 'es',
+    },
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),
       },
+      dedupe: ['react', 'react-dom', 'react/jsx-runtime', 'react/jsx-dev-runtime'],
+    },
+    optimizeDeps: {
+      include: [
+        'react',
+        'react-dom',
+        'react-dom/client',
+        'react/jsx-runtime',
+        'react/jsx-dev-runtime',
+        'lucide-react',
+        'fuse.js',
+        'marked',
+        'firebase/app',
+        'firebase/auth',
+        'firebase/firestore',
+        'pdfjs-dist',
+        'pdf-lib',
+        'xlsx',
+      ],
+      exclude: ['@huggingface/transformers'],
     },
     build: {
       rollupOptions: {
