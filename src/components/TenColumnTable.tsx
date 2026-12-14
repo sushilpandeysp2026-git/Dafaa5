@@ -110,8 +110,10 @@ export const TenColumnTable: React.FC<TenColumnTableProps> = ({
   // Row merge is always enabled across the application
   const mergeIdenticalRows = true;
 
-  // Collapsed state for folder groups
+  // Collapsed state for folder groups & per-folder row cap to avoid mounting 5,900+ DOM rows initially
   const [collapsedFolders, setCollapsedFolders] = useState<Record<string, boolean>>({});
+  const [expandedFolderRowLimit, setExpandedFolderRowLimit] = useState<Record<string, boolean>>({});
+  const hasInitializedCollapseRef = React.useRef(false);
 
   // Pagination for flat-paginated mode
   const [page, setPage] = useState(1);
@@ -141,6 +143,10 @@ export const TenColumnTable: React.FC<TenColumnTableProps> = ({
     setCollapsedFolders(prev => {
       if (!prev[targetRow.folder_name]) return prev;
       return { ...prev, [targetRow.folder_name]: false };
+    });
+    setExpandedFolderRowLimit(prev => {
+      if (prev[targetRow.folder_name]) return prev;
+      return { ...prev, [targetRow.folder_name]: true };
     });
 
     if (viewMode === 'flat-paginated') {
@@ -179,6 +185,18 @@ export const TenColumnTable: React.FC<TenColumnTableProps> = ({
     list.sort((a, b) => parseDevaInt(a) - parseDevaInt(b));
     return list;
   }, [documents]);
+
+  // Keep only the first folder expanded on initial unfiltered load to avoid ~90k initial DOM nodes
+  React.useEffect(() => {
+    if (hasInitializedCollapseRef.current || sortedFolders.length === 0) return;
+    hasInitializedCollapseRef.current = true;
+    if (selectedDocFilter || highlightedRowKey) return;
+    const initialCollapsed: Record<string, boolean> = {};
+    sortedFolders.slice(1).forEach(fName => {
+      initialCollapsed[fName] = true;
+    });
+    setCollapsedFolders(initialCollapsed);
+  }, [sortedFolders, selectedDocFilter, highlightedRowKey]);
 
   // Map folderName -> folderId from documents for consistent multi-folder filtering
   const folderNameToId = useMemo(() => {
@@ -1177,15 +1195,29 @@ export const TenColumnTable: React.FC<TenColumnTableProps> = ({
               ) : viewMode === 'folder-grouped' ? (
                 /* FOLDER-WISE GROUPED UNIFIED TABLE ("sabai folder wise eutai table") */
                 Array.from(folderGroupedRows.entries()).map(([fName, fRows]) => {
-                  const isCollapsed = !!collapsedFolders[fName];
+                  const hasActiveFilter =
+                    Boolean(submittedSearchTerm.trim()) ||
+                    folderFilter !== 'all' ||
+                    docFilter !== 'all' ||
+                    typeFilter !== 'all';
+                  const isCollapsed = hasActiveFilter ? false : !!collapsedFolders[fName];
+                  const INITIAL_FOLDER_ROW_LIMIT = 50;
+                  const showAllFolderRows =
+                    hasActiveFilter ||
+                    Boolean(expandedFolderRowLimit[fName]) ||
+                    fRows.length <= INITIAL_FOLDER_ROW_LIMIT;
+                  const visibleFRows = showAllFolderRows
+                    ? fRows
+                    : fRows.slice(0, INITIAL_FOLDER_ROW_LIMIT);
+                  const hiddenRowCount = Math.max(0, fRows.length - visibleFRows.length);
                   const targetFolderId = folderNameToId.get(fName) || '';
                   const folderId = targetFolderId || fRows[0]?.folder_id || '';
                   const uniquePdfsInFolder = Array.from(new Set(fRows.map(r => r.pdf_name))).length;
                   const sharedTotalCount = folderFilter === 'all'
                     ? rows.filter(r => rowBelongsToFolder(r, targetFolderId, fName)).length
                     : fRows.length;
-                  // Compute row spans specifically inside this folder group
-                  const folderSpans = computeRowSpans(fRows);
+                  // Compute row spans strictly over rendered rows in this folder group
+                  const folderSpans = computeRowSpans(visibleFRows);
 
                   return (
                     <React.Fragment key={`folder-group-${fName}`}>
@@ -1227,10 +1259,26 @@ export const TenColumnTable: React.FC<TenColumnTableProps> = ({
 
                       {/* Folder Rows (with merged cells when enabled) */}
                       {!isCollapsed &&
-                        fRows.map((r, rIdx) => {
+                        visibleFRows.map((r, rIdx) => {
                           const rowKey = `m-${r.folder_id}-${r.subfolder_id || '0'}-${r.pdf_name}-${r.section_id || 'sec'}-${r.anusuchi_id || 'sch'}-${rIdx}`;
                           return renderRow(r, rowKey, folderSpans[rIdx]);
                         })}
+
+                      {!isCollapsed && hiddenRowCount > 0 && (
+                        <tr className="bg-slate-50/90 border-b border-slate-200">
+                          <td colSpan={totalTableColumns} className="p-2.5 text-center">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedFolderRowLimit(prev => ({ ...prev, [fName]: true }))
+                              }
+                              className="px-3.5 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 font-semibold text-xs transition-colors cursor-pointer"
+                            >
+                              बाँकी {hiddenRowCount.toLocaleString('ne-NP')} रेकर्ड देखाउनुहोस् (कुल {fRows.length.toLocaleString('ne-NP')})
+                            </button>
+                          </td>
+                        </tr>
+                      )}
                     </React.Fragment>
                   );
                 })

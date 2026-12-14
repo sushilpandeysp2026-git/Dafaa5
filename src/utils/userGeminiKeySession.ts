@@ -13,6 +13,8 @@ import {
   getActiveAuthBearerToken,
   getActiveAuthUser,
   getConfiguredGoogleClientId,
+  isAllowedDefaultGisOrigin,
+  isExplicitGoogleClientIdConfigured,
   setInMemoryGoogleSession,
   subscribeActiveAuthUser,
 } from './googleAuthSession';
@@ -53,8 +55,12 @@ function formatSignInErrorMessage(
   projectHint: string
 ): string {
   const code = String(err?.code || '');
-  if (code === 'auth/unauthorized-domain' || code === 'gis/unauthorized-origin') {
-    return `यो डोमेन (${host}) Google Sign-In को Authorized Origins / Domains मा थपिएको छैन। Google Cloud Console${projectHint} → Credentials → OAuth 2.0 Web Client → Authorized JavaScript origins मा "${typeof window !== 'undefined' ? window.location.origin : host}" थप्नुहोस्।`;
+  const originStr = typeof window !== 'undefined' ? window.location.origin : host;
+  if (code === 'auth/unauthorized-domain') {
+    return `यो डोमेन (${host}) Firebase Authentication को Authorized Domains मा थपिएको छैन। Firebase Console${projectHint} → Authentication → Settings → Authorized domains मा "${host}" थप्नुहोस्।`;
+  }
+  if (code === 'gis/unauthorized-origin') {
+    return `यो डोमेन (${host}) Google OAuth Client को Authorized JavaScript origins मा थपिएको छैन। Google Cloud Console${projectHint} → Credentials → OAuth 2.0 Web Client → Authorized JavaScript origins मा "${originStr}" थप्नुहोस्।`;
   }
   if (code === 'auth/network-request-failed') {
     return 'नेटवर्क ढिलो वा अवरुद्ध भएकोले Google Sign-In पूरा हुन सकेन। कृपया इन्टरनेट जडान वा पपअप सेटिङ जाँच गरी पुनः प्रयास गर्नुहोस्।';
@@ -236,9 +242,15 @@ export async function signInWithGoogleUnified(
     const projectHint = options?.projectId ? ` (${options.projectId})` : '';
     const googleClientId = getConfiguredGoogleClientId();
 
-    // Primary: direct client-side Google Identity Services OAuth (no Firestore dependency, memory-only token)
+    // Primary on registered GIS origins (AI Studio / localhost) or when explicit VITE_GOOGLE_CLIENT_ID is configured:
+    // On custom Vercel domains without VITE_GOOGLE_CLIENT_ID, skip bundled AI Studio oAuthClientId (prevents Error 400: origin_mismatch)
+    // and go straight to Firebase signInWithPopup (which routes via Firebase authDomain + Authorized Domains).
+    const canTryDirectGis =
+      Boolean(googleClientId) &&
+      (isExplicitGoogleClientIdConfigured() || isAllowedDefaultGisOrigin());
+
     if (
-      googleClientId &&
+      canTryDirectGis &&
       typeof window !== 'undefined' &&
       typeof (window as any).google?.accounts?.oauth2?.initTokenClient === 'function'
     ) {
@@ -253,7 +265,7 @@ export async function signInWithGoogleUnified(
           reportSignInError(formatSignInErrorMessage(gisErr, host, projectHint), options);
           return null;
         }
-        // For client/script availability or popup-origin issues, fall through to Google popup provider
+        // For client/script availability or popup-origin issues, fall through to Firebase Google popup provider
       }
     }
 

@@ -12,6 +12,7 @@ import {
   BookOpen,
   Book,
   Volume2,
+  VolumeX,
   Square,
   AlertCircle,
   ExternalLink,
@@ -66,6 +67,13 @@ import {
 import { toDevaDigits } from '../utils/summaryCoverage';
 import { safeFetchJson } from '../utils/safeFetchJson';
 import { getFirebaseAuthHeaders, useUserGeminiKeySession } from '../utils/userGeminiKeySession';
+import {
+  resolvePortalSearchScope,
+  runLocalPortalAiSearch,
+  speakLocalNepaliText,
+  stopLocalNepaliSpeech,
+  type LocalPortalAiSearchResult,
+} from '../utils/portalSmartSearch';
 
 interface FolderQuickSearchProps {
   isAdminOrOwner?: boolean;
@@ -266,10 +274,14 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
   const [aiError, setAiError] = useState('');
   const [aiResult, setAiResult] = useState<FolderSmartAiResult | null>(null);
   const [lastAiSignature, setLastAiSignature] = useState('');
+  const [localAiLoading, setLocalAiLoading] = useState(false);
+  const [localAiResult, setLocalAiResult] = useState<LocalPortalAiSearchResult | null>(null);
+  const [isSpeakingLocalAi, setIsSpeakingLocalAi] = useState(false);
 
   React.useEffect(() => {
     return () => {
       stopSabdakoshSpeech();
+      stopLocalNepaliSpeech();
     };
   }, []);
 
@@ -338,12 +350,23 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
         pdfSummaryMatches: [] as PdfSummarySearchResult[],
         pdfCount: 0,
         totalMatches: 0,
+        effectiveQuery: '',
+        scopeBadge: `${folderId} फोल्डर मात्र`,
       };
     }
 
+    const portalScope = resolvePortalSearchScope({
+      query: trimmed,
+      documents: documents || [],
+      allRows: folderRows,
+      cachedPdfSummaries,
+      presetScope: { type: 'folder', folderId, folderName },
+    });
+
+    const activeQuery = portalScope.effectiveQuery || trimmed;
     const { prepared, scored } = searchLegalRowsWithFallback(
-      folderRows,
-      trimmed,
+      portalScope.scopedRows,
+      activeQuery,
       row => rowDafaMap.get(row),
       {
         allowAnusuchiOnDottedNumber: kindFilter === 'anusuchi',
@@ -375,10 +398,16 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
     }
     finalRows = deduplicateRowsCanonical(finalRows);
 
+    const lockedPaths = portalScope.lockedDocPaths;
     const pdfSummaryMatches =
       kindFilter === 'all'
-        ? searchPdfSummariesRanked(cachedPdfSummaries, documents, trimmed, {
+        ? searchPdfSummariesRanked(portalScope.scopedPdfSummaries, portalScope.scopedDocs, activeQuery, {
             preFilter: (rec, doc) => {
+              if (lockedPaths.size > 0) {
+                if (rec.pdfPath && lockedPaths.has(rec.pdfPath)) return true;
+                if (doc?.path && lockedPaths.has(doc.path)) return true;
+                return false;
+              }
               if (rec.pdfPath && folderPdfKeys.has(rec.pdfPath)) return true;
               const canon = canonicalPdfKey(rec.pdfName || rec.pdfPath);
               if (canon && folderPdfKeys.has(canon)) return true;
@@ -393,19 +422,81 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
       uniquePdfKeys.add(pm.record.pdfPath || pm.record.pdfName);
     }
 
+    const scopeBadge =
+      portalScope.scopeDecision.tier === 1 &&
+      Boolean(portalScope.scopeDecision.lockedTargetPdfNames?.length)
+        ? portalScope.scopeDecision.scopeBadge
+        : `${folderId} फोल्डर मात्र`;
+
     return {
       matches: finalRows,
       matchMetaByRow: metaMap,
       pdfSummaryMatches,
       pdfCount: uniquePdfKeys.size,
       totalMatches: finalRows.length,
+      effectiveQuery: activeQuery,
+      scopeBadge,
     };
   }, [folderRows, rowDafaMap, pdfSummaryLookup, cachedPdfSummaries, documents, folderPdfKeys, folderId, folderName, submittedQuery, kindFilter]);
 
+  const mergedMatches = useMemo(() => {
+    const base = searchResult.matches;
+    const rescued = localAiResult?.rescuedRows || [];
+    if (rescued.length === 0) return base;
+    const seen = new Set(base);
+    const out = [...base];
+    for (const r of rescued) {
+      if (kindFilter === 'anusuchi' && !isAnusuchiRow(r) && !r.anusuchi_id) continue;
+      if (kindFilter === 'dafa' && isAnusuchiRow(r)) continue;
+      if (!seen.has(r)) {
+        seen.add(r);
+        out.push(r);
+      }
+    }
+    return deduplicateRowsCanonical(out);
+  }, [searchResult.matches, localAiResult, kindFilter]);
+
+  const effectiveTotalMatches = mergedMatches.length;
+  const effectivePdfCount = useMemo(() => {
+    const keys = new Set(mergedMatches.map(r => r.pdf_path || r.pdf_name));
+    for (const pm of searchResult.pdfSummaryMatches) {
+      keys.add(pm.record.pdfPath || pm.record.pdfName);
+    }
+    return keys.size;
+  }, [mergedMatches, searchResult.pdfSummaryMatches]);
+
   const displayedMatches = useMemo(
-    () => searchResult.matches.slice(0, limit),
-    [searchResult.matches, limit]
+    () => mergedMatches.slice(0, limit),
+    [mergedMatches, limit]
   );
+
+  const runLocalFolderAiEngine = async (overrideQuery?: string) => {
+    const activeQuery = (overrideQuery ?? query).trim();
+    if (!activeQuery || kindFilter === 'sabdartha') {
+      setLocalAiResult(null);
+      return;
+    }
+    stopLocalNepaliSpeech();
+    setIsSpeakingLocalAi(false);
+    setLocalAiLoading(true);
+    try {
+      const res = await runLocalPortalAiSearch({
+        query: activeQuery,
+        documents: documents || [],
+        allRows: folderRows,
+        cachedDafaMap,
+        cachedPdfSummaries,
+        presetScope: { type: 'folder', folderId, folderName },
+        kindFilter,
+        maxDistinctPdfs: 3,
+      });
+      setLocalAiResult(res);
+    } catch {
+      setLocalAiResult(null);
+    } finally {
+      setLocalAiLoading(false);
+    }
+  };
 
   const runFolderAiSearch = async (overrideQuery?: string, overrideGoogle?: boolean, forceHasKey = false) => {
     const activeQuery = (overrideQuery ?? query).trim();
@@ -433,13 +524,20 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
     setLastAiSignature(sig);
 
     try {
-      const canReuse = activeQuery === submittedQuery.trim() && searchResult.matches.length > 0;
+      const portalScope = resolvePortalSearchScope({
+        query: activeQuery,
+        documents: documents || [],
+        allRows: folderRows,
+        cachedPdfSummaries,
+        presetScope: { type: 'folder', folderId, folderName },
+      });
+      const canReuse = activeQuery === submittedQuery.trim() && mergedMatches.length > 0;
       const topRows = canReuse
-        ? searchResult.matches.slice(0, 5)
+        ? mergedMatches.slice(0, 5)
         : (() => {
             const { scored } = searchLegalRowsWithFallback(
-              folderRows,
-              activeQuery,
+              portalScope.scopedRows,
+              portalScope.effectiveQuery || activeQuery,
               row => rowDafaMap.get(row),
               {
                 allowAnusuchiOnDottedNumber: kindFilter === 'anusuchi',
@@ -508,12 +606,15 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
   };
 
   const handleSelectKindFilter = (nextFilter: 'all' | 'dafa' | 'anusuchi' | 'sabdartha') => {
+    stopLocalNepaliSpeech();
+    setIsSpeakingLocalAi(false);
     if (nextFilter === 'sabdartha') {
       stopSabdakoshSpeech();
       setSpeakingSabdakoshId(null);
       setKindFilter('sabdartha');
       setSubmittedQuery('');
       setAiResult(null);
+      setLocalAiResult(null);
       setAiError('');
       setLastAiSignature('');
       return;
@@ -523,6 +624,7 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
       setSpeakingSabdakoshId(null);
       setSubmittedQuery('');
       setAiResult(null);
+      setLocalAiResult(null);
       setAiError('');
       setLastAiSignature('');
     }
@@ -535,6 +637,7 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
     if (kindFilter === 'sabdartha') {
       setSubmittedQuery(trimmed);
       setAiResult(null);
+      setLocalAiResult(null);
       setAiError('');
       return;
     }
@@ -542,16 +645,21 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
     setLimit(8);
     if (!trimmed) {
       setAiResult(null);
+      setLocalAiResult(null);
       setAiError('');
       return;
     }
+    void runLocalFolderAiEngine(trimmed);
     void runFolderAiSearch();
   };
 
   const handleClear = () => {
+    stopLocalNepaliSpeech();
+    setIsSpeakingLocalAi(false);
     setQuery('');
     setSubmittedQuery('');
     setAiResult(null);
+    setLocalAiResult(null);
     setAiError('');
     setLastAiSignature('');
     setLimit(8);
@@ -559,7 +667,7 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
 
   const hasQuery = query.trim().length > 0;
   const hasSubmittedQuery = submittedQuery.trim().length > 0;
-  const primaryMatchedRow = searchResult.matches[0];
+  const primaryMatchedRow = mergedMatches[0];
 
   return (
     <div className="space-y-2 w-full">
@@ -577,8 +685,11 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
               setQuery(e.target.value);
               setAiError('');
               if (!e.target.value.trim()) {
+                stopLocalNepaliSpeech();
+                setIsSpeakingLocalAi(false);
                 setSubmittedQuery('');
                 setAiResult(null);
+                setLocalAiResult(null);
                 setLastAiSignature('');
               }
             }}
@@ -634,10 +745,10 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
 
           <button
             type="submit"
-            disabled={!hasQuery || aiLoading}
+            disabled={!hasQuery || aiLoading || localAiLoading}
             className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-white text-xs font-bold whitespace-nowrap cursor-pointer disabled:bg-slate-300 transition-colors ${s.submitBtn}`}
           >
-            {aiLoading ? (
+            {aiLoading || localAiLoading ? (
               <RefreshCw className="w-3 h-3 animate-spin" />
             ) : (
               <Search className="w-3 h-3" />
@@ -786,6 +897,7 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
                 setSubmittedQuery(ex);
                 setLimit(8);
                 setAiError('');
+                void runLocalFolderAiEngine(ex);
                 if (canUseGeminiAi || useExternalInternet) {
                   void runFolderAiSearch(ex, useExternalInternet);
                 }
@@ -828,16 +940,133 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
       )}
 
       {/* Loading Indicator */}
-      {kindFilter !== 'sabdartha' && aiLoading && (
+      {kindFilter !== 'sabdartha' && (aiLoading || localAiLoading) && (
         <div className="rounded-lg border border-indigo-200 bg-indigo-50/70 px-3 py-2 flex items-center gap-2 text-xs font-semibold text-indigo-900">
           <RefreshCw className="w-3.5 h-3.5 animate-spin text-indigo-600 shrink-0" />
           <span>
-            {useExternalInternet
+            {useExternalInternet && aiLoading
               ? `“${folderName}” का PDF + बाह्य इन्टरनेटमा खोजिँदैछ...`
-              : `“${folderName}” भित्रका PDF मा खोजिँदैछ...`}
+              : `“${folderName}” फोल्डरभित्र AI Brain द्वारा सटीक दफा र उपदफा खोजिँदैछ...`}
           </span>
         </div>
       )}
+
+      {/* Zero-Cost Local Folder AI Brain Result Card */}
+      {kindFilter !== 'sabdartha' &&
+        !aiResult &&
+        !localAiLoading &&
+        localAiResult &&
+        hasSubmittedQuery &&
+        localAiResult.items.length > 0 && (
+          <div className={`rounded-lg border ${s.resultAccent} bg-gradient-to-br from-indigo-50/40 via-white to-emerald-50/30 p-3 space-y-2`}>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <div className="flex flex-wrap items-center gap-1.5 font-bold">
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-100 text-indigo-900 border border-indigo-300">
+                  <Sparkles className="w-3 h-3 text-indigo-700" />
+                  <span>फोल्डर स्थानीय AI उत्तर (० API शुल्क)</span>
+                </span>
+                <span className={`px-2 py-0.5 rounded border text-[10px] ${s.scopeBadge}`}>
+                  दायरा: {localAiResult.scope.scopeDecision.scopeBadge || `${folderId} फोल्डर मात्र`}
+                </span>
+              </div>
+              {localAiResult.spokenReply && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isSpeakingLocalAi) {
+                      stopLocalNepaliSpeech();
+                      setIsSpeakingLocalAi(false);
+                    } else {
+                      setIsSpeakingLocalAi(true);
+                      speakLocalNepaliText(localAiResult.spokenReply, () =>
+                        setIsSpeakingLocalAi(false)
+                      );
+                    }
+                  }}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-bold cursor-pointer transition-colors ${
+                    isSpeakingLocalAi
+                      ? 'bg-rose-600 hover:bg-rose-500 text-white'
+                      : 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                  }`}
+                >
+                  {isSpeakingLocalAi ? (
+                    <>
+                      <VolumeX className="w-3 h-3" />
+                      <span>रोक्नुहोस्</span>
+                    </>
+                  ) : (
+                    <>
+                      <Volume2 className="w-3 h-3" />
+                      <span>सुन्नुहोस्</span>
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
+
+            {localAiResult.spokenReply && (
+              <div className="rounded bg-white/95 border border-indigo-200 px-2.5 py-1.5 text-xs text-slate-900 leading-relaxed font-medium">
+                {localAiResult.spokenReply}
+              </div>
+            )}
+
+            <div className="space-y-1.5">
+              {localAiResult.items.map((item, idx) => (
+                <div
+                  key={`${item.pdfPath}_${item.sectionCitation}_${idx}`}
+                  className="rounded border border-slate-200 bg-white p-2 space-y-1"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-1">
+                    <div className="flex flex-wrap items-center gap-1 text-[11px]">
+                      {localAiResult.items.length > 1 && (
+                        <span className="px-1.5 py-0.5 rounded bg-slate-900 text-white text-[9px] font-bold">
+                          {toDevaDigits(idx + 1)}
+                        </span>
+                      )}
+                      <span className="font-bold text-rose-800 bg-rose-50 border border-rose-200 px-1.5 py-0.5 rounded">
+                        {item.cleanPdfTitle}
+                      </span>
+                      <span className="font-bold text-indigo-900 bg-indigo-50 border border-indigo-200 px-1.5 py-0.5 rounded">
+                        {item.sectionCitation}
+                        {item.sectionTitle ? ` — ${item.sectionTitle}` : ''}
+                      </span>
+                      {item.matchedUpdafaLabel && (
+                        <span className="font-bold text-teal-900 bg-teal-50 border border-teal-300 px-1.5 py-0.5 rounded">
+                          {item.matchedUpdafaLabel}
+                          {item.matchedUpdafaTitle ? ` (${item.matchedUpdafaTitle})` : ''}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onOpenPdf(
+                            item.pdfPath,
+                            String(item.page || '1'),
+                            getDisplaySectionId(item.row) || item.sectionTitle
+                          )
+                        }
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white text-[10px] font-semibold cursor-pointer"
+                      >
+                        <Eye className="w-2.5 h-2.5" />
+                        <span>PDF पृ. {item.page}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onOpenModal(item.row, mergedMatches)}
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-white text-[10px] font-semibold cursor-pointer"
+                      >
+                        <span>विवरण</span>
+                      </button>
+                    </div>
+                  </div>
+                  <p className="text-[11px] text-slate-800 leading-relaxed">{item.conciseSummary}</p>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
 
       {/* Compact Folder AI Result Card */}
       {kindFilter !== 'sabdartha' && aiResult && !aiLoading && hasSubmittedQuery && (
@@ -982,7 +1211,7 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
               )}
               <button
                 type="button"
-                onClick={() => onOpenModal(primaryMatchedRow, searchResult.matches)}
+                onClick={() => onOpenModal(primaryMatchedRow, mergedMatches)}
                 className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-semibold cursor-pointer"
               >
                 <Sparkles className="w-3 h-3 text-amber-300" />
@@ -1004,21 +1233,21 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
       )}
 
       {/* Folder-Only Structure Matches Tray (only when not in exclusive शब्दार्थ mode) */}
-      {kindFilter !== 'sabdartha' && hasSubmittedQuery && (!aiResult || aiResult.mode === 'pdf-only' || searchResult.totalMatches > 0 || searchResult.pdfSummaryMatches.length > 0) && (
+      {kindFilter !== 'sabdartha' && hasSubmittedQuery && (!aiResult || aiResult.mode === 'pdf-only' || effectiveTotalMatches > 0 || searchResult.pdfSummaryMatches.length > 0) && (
         <div className={`rounded-lg border ${s.resultAccent} bg-white/95 p-2.5 space-y-2`}>
           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
             <div className="flex items-center gap-1.5 font-semibold text-slate-800 tabular-nums flex-wrap">
               <span className={`px-1.5 py-0.5 rounded border text-[10px] font-bold ${s.scopeBadge}`}>
-                {folderId} फोल्डर मात्र
+                {searchResult.scopeBadge}
               </span>
               <span>
-                नतिजा: <strong>{toDevaDigits(searchResult.totalMatches)}</strong> रेकर्ड
+                नतिजा: <strong>{toDevaDigits(effectiveTotalMatches)}</strong> रेकर्ड
                 {searchResult.pdfSummaryMatches.length > 0 && (
                   <>
                     {' '}· <strong className="text-teal-700">{toDevaDigits(searchResult.pdfSummaryMatches.length)}</strong> PDF सारांश
                   </>
                 )}{' '}
-                · <strong>{toDevaDigits(searchResult.pdfCount)}</strong> PDF
+                · <strong>{toDevaDigits(effectivePdfCount)}</strong> PDF
               </span>
             </div>
             <button
@@ -1111,12 +1340,12 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
             </div>
           )}
 
-          {searchResult.totalMatches === 0 && searchResult.pdfSummaryMatches.length === 0 ? (
+          {effectiveTotalMatches === 0 && searchResult.pdfSummaryMatches.length === 0 ? (
             <div className="rounded bg-slate-50 border border-slate-200 p-2.5 text-center text-[11px] text-slate-600">
               “{submittedQuery}” सँग मिल्दो सामग्री यस फोल्डरमा फेला परेन।
               {!useExternalInternet && ' बाह्य इन्टरनेटबाट पनि खोज्न "बाह्य इन्टरनेट" मा टिक लगाएर "खोज्नुहोस्" थिच्नुहोस्।'}
             </div>
-          ) : searchResult.totalMatches > 0 ? (
+          ) : effectiveTotalMatches > 0 ? (
             <div className="space-y-1.5 max-h-[260px] overflow-y-auto pr-1">
               {displayedMatches.map((row, idx) => {
                 const isAnu = isAnusuchiRow(row);
@@ -1131,9 +1360,10 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
                 const physPage = toPhysicalPdfPage(row.pdf_path, devaToNum(rawPage));
                 const dafaRec = rowDafaMap.get(row);
                 const cleanSumText = buildRowSummarySearchText(dafaRec);
-                const displaySummaryText = getMatchedSummaryDisplayText(dafaRec, submittedQuery, 230);
+                const activeMatchQ = searchResult.effectiveQuery || submittedQuery;
+                const displaySummaryText = getMatchedSummaryDisplayText(dafaRec, activeMatchQ, 230);
                 const hasCleanSummary = Boolean(displaySummaryText);
-                const summaryMatched = Boolean(cleanSumText && hasSummaryMatch(submittedQuery, cleanSumText));
+                const summaryMatched = Boolean(cleanSumText && hasSummaryMatch(activeMatchQ, cleanSumText));
                 const matchMeta = searchResult.matchMetaByRow.get(row);
                 const highlightText = isAnu
                   ? [anuId, anuTitle].filter(Boolean).join(' ')
@@ -1265,7 +1495,7 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
                       )}
                       <button
                         type="button"
-                        onClick={() => onOpenModal(row, searchResult.matches)}
+                        onClick={() => onOpenModal(row, mergedMatches)}
                         className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-900 hover:bg-slate-800 text-white text-[10px] font-semibold cursor-pointer"
                       >
                         <Sparkles className="w-2.5 h-2.5 text-amber-300" />
@@ -1285,14 +1515,14 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
                 );
               })}
 
-              {searchResult.totalMatches > limit && (
+              {effectiveTotalMatches > limit && (
                 <div className="pt-1 flex justify-center">
                   <button
                     type="button"
                     onClick={() => setLimit(l => l + 12)}
                     className="px-3 py-1 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-bold cursor-pointer"
                   >
-                    थप देखाउनुहोस् ({toDevaDigits(searchResult.totalMatches - limit)} बाँकी)
+                    थप देखाउनुहोस् ({toDevaDigits(effectiveTotalMatches - limit)} बाँकी)
                   </button>
                 </div>
               )}

@@ -193,16 +193,6 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
     return subscribeSemanticBrainStatus(setSemanticBrainStatus);
   }, []);
 
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const timer = window.setTimeout(() => {
-      triggerAiPreloadNow(false);
-    }, 1000);
-    return () => {
-      window.clearTimeout(timer);
-    };
-  }, []);
-
   const [voiceIndexDocs, setVoiceIndexDocs] = useState<DocumentSummary[]>([]);
 
   useEffect(() => {
@@ -280,6 +270,12 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
   const [memoryTurnCount, setMemoryTurnCount] = useState<number>(
     () => getStoredVoiceMemory().recentTurns.length
   );
+
+  useEffect(() => {
+    if (hudVisible) {
+      triggerAiPreloadNow(true);
+    }
+  }, [hudVisible]);
 
   useEffect(() => {
     return subscribeMicPermissionState(granted => {

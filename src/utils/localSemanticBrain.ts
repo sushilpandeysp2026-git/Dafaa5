@@ -154,7 +154,7 @@ function pickPreferredSummaryText(
 
   const updafaArr = Array.isArray(rec.updafaItems) ? rec.updafaItems : [];
   const updafaDetails = updafaArr
-    .slice(0, 12)
+    .slice(0, 16)
     .map(u => {
       const obs = Array.isArray(u.obligations) ? u.obligations.slice(0, 2).join(' ') : '';
       return [u.label || '', u.title || '', u.summaryNepali || '', obs]
@@ -173,28 +173,41 @@ function pickPreferredSummaryText(
     .filter(Boolean)
     .join('\n');
 
-  const fullSummary = blockRawForDefs.replace(/\s+/g, ' ').trim().slice(0, 3600);
+  const fullSummary = blockRawForDefs.replace(/\s+/g, ' ').trim().slice(0, 4800);
   const definedClauses = extractDefinitionClauses(blockRawForDefs);
   const definedTerms = Array.from(new Set(definedClauses.map(c => c.headTerm)));
   const defClauses = toDefMeta(definedClauses);
   const updafaTitles = updafaArr
-    .slice(0, 8)
+    .slice(0, 16)
     .map(u => [u.label || '', u.title || ''].filter(Boolean).join(' '))
     .filter(Boolean)
     .join(', ');
 
+  // Build balanced per-updafa compact snippets so later updafas (#4, #5, #6...) are NEVER truncated before MiniLM embedding
+  const perUpdafaCap = updafaArr.length > 0 ? Math.max(70, Math.floor(720 / Math.min(updafaArr.length, 12))) : 0;
+  const updafaBalancedSnippets = updafaArr
+    .slice(0, 14)
+    .map(u => {
+      const lbl = [u.label || '', u.title || ''].filter(Boolean).join(' ');
+      const body = String(u.summaryNepali || '').replace(/\s+/g, ' ').trim().slice(0, perUpdafaCap);
+      return `${lbl ? `${lbl}: ` : ''}${body}`.trim();
+    })
+    .filter(Boolean)
+    .join(' | ');
+
   // Build compact high-signal worker text so MiniLM-L12-v2's token window sees ALL defined terms & updafa topics
   const workerParts = [
     definedTerms.length > 0 ? `परिभाषित शब्द: ${definedTerms.join(', ')}` : '',
-    updafaTitles ? `उपदफा: ${updafaTitles}` : '',
-    fullSummary.slice(0, 720),
+    updafaTitles ? `उपदफा शीर्षक: ${updafaTitles}` : '',
+    updafaBalancedSnippets || fullSummary.slice(0, 820),
+    updafaBalancedSnippets && rec.summaryNepali ? String(rec.summaryNepali).slice(0, 220) : '',
   ]
     .filter(Boolean)
     .join(' | ');
 
   return {
     fullSummary,
-    compactWorkerSummary: workerParts.slice(0, 920),
+    compactWorkerSummary: workerParts.slice(0, 1180),
     definedTerms,
     defClauses,
   };
@@ -247,6 +260,11 @@ let cachedRowByKey = new Map<string, LegalRow>();
 let cachedWorkerItems: WorkerLegalItem[] = [];
 let cachedDatasetKey = '';
 let fullDatasetRowCount = 0;
+let pendingSyncSnapshot: {
+  rows: LegalRow[];
+  cachedDafaMap?: Map<string, StoredDafaSummaryRecord>;
+  cachedPdfSummaries?: StoredPdfSummaryRecord[];
+} | null = null;
 
 interface PendingSearchWaiter {
   resolve: (matches: Array<{ id: string; score: number }>) => void;
@@ -453,7 +471,7 @@ function ensureIndexesBuilt(
   });
 
   const contentHash = computeDatasetContentHash(workerItems);
-  const nextDatasetKey = `minilm_q4_v4_${contentHash}_n${workerItems.length}`;
+  const nextDatasetKey = `minilm_q4_v5_${contentHash}_n${workerItems.length}`;
   lastFuseRowsRef = rows;
   lastFuseDafaSize = dafaSize;
   lastFusePdfSummarySize = pdfSummarySize;
@@ -507,6 +525,13 @@ function getOrCreateWorker(): Worker | null {
 
       if (msg.type === 'PRELOAD_COMPLETE') {
         workerPreloadDone = true;
+        if (pendingSyncSnapshot && pendingSyncSnapshot.rows.length > 0) {
+          ensureIndexesBuilt(
+            pendingSyncSnapshot.rows,
+            pendingSyncSnapshot.cachedDafaMap,
+            pendingSyncSnapshot.cachedPdfSummaries
+          );
+        }
         if (cachedWorkerItems.length > 0 && cachedDatasetKey && workerIndexedDatasetKey !== cachedDatasetKey) {
           if (lastFuseDafaSize > 0) {
             postIndexItemsToWorker(worker, cachedDatasetKey, cachedWorkerItems);
@@ -596,16 +621,24 @@ function getOrCreateWorker(): Worker | null {
 
 export function shouldDeferAiPreloadOnConnection(): boolean {
   if (typeof navigator === 'undefined') return false;
+  // Defer automatic 65MB ONNX download + WASM indexing on mobile viewports so initial browsing & PDFs stay instant
+  if (typeof window !== 'undefined' && window.innerWidth < 768) {
+    return true;
+  }
   const nav = navigator as Navigator & {
     connection?: { saveData?: boolean; effectiveType?: string };
     mozConnection?: { saveData?: boolean; effectiveType?: string };
     webkitConnection?: { saveData?: boolean; effectiveType?: string };
+    hardwareConcurrency?: number;
   };
+  if (typeof nav.hardwareConcurrency === 'number' && nav.hardwareConcurrency > 0 && nav.hardwareConcurrency <= 4) {
+    return true;
+  }
   const conn = nav.connection || nav.mozConnection || nav.webkitConnection;
   if (!conn) return false;
   if (conn.saveData === true) return true;
   const eff = String(conn.effectiveType || '').toLowerCase();
-  return eff === 'slow-2g' || eff === '2g';
+  return eff === 'slow-2g' || eff === '2g' || eff === '3g';
 }
 
 export function triggerAiPreloadNow(force: boolean = false): void {
@@ -623,11 +656,11 @@ export function triggerAiPreloadNow(force: boolean = false): void {
 }
 
 /**
- * Triggers the silent background AI brain PRELOAD 1 second after initial page load
- * on Wi-Fi / 4G / 5G with zero popups or UI blocking. Only defers on Save-Data or 2G
- * until the user taps the mic button.
+ * Triggers the silent background AI brain PRELOAD only after initial page & PDFs settle
+ * on fast desktop broadband, while deferring automatically on mobile/low-core/3G/Save-Data
+ * until the user taps the AI / mic button.
  */
-export function scheduleSilentAiPreload(delayMs = 1000): () => void {
+export function scheduleSilentAiPreload(delayMs = 8000): () => void {
   if (typeof window === 'undefined' || typeof Worker === 'undefined') {
     return () => {};
   }
@@ -639,8 +672,13 @@ export function scheduleSilentAiPreload(delayMs = 1000): () => void {
   }
   preloadTimerId = window.setTimeout(() => {
     preloadTimerId = null;
-    triggerAiPreloadNow(false);
-  }, Math.max(200, delayMs));
+    const idleCb = (window as Window & { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number }).requestIdleCallback;
+    if (typeof idleCb === 'function') {
+      idleCb(() => triggerAiPreloadNow(false), { timeout: 3000 });
+    } else {
+      triggerAiPreloadNow(false);
+    }
+  }, Math.max(1000, delayMs));
 
   return () => {
     if (preloadTimerId !== null) {
@@ -652,7 +690,7 @@ export function scheduleSilentAiPreload(delayMs = 1000): () => void {
 
 /**
  * Keeps the Web Worker semantic index synced with the loaded dataset + offline summaries
- * once the background model preload has finished cleanly.
+ * once the background model preload has finished cleanly (avoids synchronous Fuse/hash work on startup).
  */
 export function syncRowsWithSemanticBrain(
   rows: LegalRow[],
@@ -661,12 +699,14 @@ export function syncRowsWithSemanticBrain(
 ): void {
   if (!rows || rows.length === 0) return;
   fullDatasetRowCount = Math.max(fullDatasetRowCount, rows.length);
+  pendingSyncSnapshot = { rows, cachedDafaMap, cachedPdfSummaries };
+  if (!workerPreloadDone || !workerInstance) return;
+
   const { workerItems, datasetKey, dafaSize } = ensureIndexesBuilt(
     rows,
     cachedDafaMap,
     cachedPdfSummaries
   );
-  if (!workerPreloadDone || !workerInstance) return;
   if (workerIndexedDatasetKey === datasetKey) return;
 
   if (dafaSize > 0) {

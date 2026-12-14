@@ -749,11 +749,11 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
       destroyPendingTask();
       const activeUrl = candidateUrls[idx];
       const adaptiveChunkSize =
-        typeof window !== 'undefined' && window.innerWidth >= 640 ? 524288 : 262144;
+        typeof window !== 'undefined' && window.innerWidth >= 640 ? 262144 : 131072;
       loadingTask = pdfjsLib.getDocument({
         url: activeUrl,
-        rangeChunkSize: adaptiveChunkSize, // 256 KB mobile / 512 KB PC -> cuts roundtrips 4x-8x while streaming page 1 immediately
-        disableAutoFetch: false, // Pre-stream adjacent chunks quietly so next/prev page & probe jumps are instant
+        rangeChunkSize: adaptiveChunkSize, // 128 KB mobile / 256 KB PC -> fast initial page render on 4G
+        disableAutoFetch: true, // Stream only requested page ranges instead of downloading entire multi-MB PDFs eagerly
         disableStream: false,
         ...PDFJS_RESOURCE_OPTS,
       });
@@ -851,9 +851,9 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
       const finalScale = Math.max(0.15, Math.min(3.8, fitScale * zoomScale));
 
       const isMobileViewport = !isPcScreen;
-      const mobileMaxDpr = zoomScale > 1.25 ? 1.85 : 1.5;
+      const mobileMaxDpr = zoomScale > 1.25 ? 1.55 : 1.25;
       const rawDpr = Math.min(window.devicePixelRatio || 1, isMobileViewport ? mobileMaxDpr : 2);
-      const maxEdgePx = isMobileViewport ? 2600 : 3840;
+      const maxEdgePx = isMobileViewport ? (zoomScale > 1.25 ? 2100 : 1650) : 3400;
       const viewport = pdfPage.getViewport({ scale: finalScale });
       const maxBitmapScale = Math.min(
         rawDpr,
@@ -943,6 +943,11 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
 
       // Restore logical CSS-pixel DPR transform before drawing highlight / ordinance overlays
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      // Reveal painted page immediately without blocking on text-layer probes
+      if (mySeq === renderSeqRef.current && pdfDocRef.current === doc) {
+        setRenderingPage(false);
+      }
 
       // Highlight ONLY the single best matching header in RED deterministically + draw non-destructive ordinance strikethroughs
       let firstHighlightTop: number | null = null;
@@ -1080,7 +1085,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
               if (probedQueryRef.current !== probeKey) {
                 probedQueryRef.current = probeKey;
                 const offsets: number[] = [];
-                for (let d = 1; d <= 20; d++) {
+                for (let d = 1; d <= 4; d++) {
                   offsets.push(d, -d);
                 }
                 const minNonToc = safePage >= 6 ? 3 : 1;
@@ -1297,7 +1302,10 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
         prewarmTimerRef.current = window.setTimeout(() => {
           prewarmTimerRef.current = null;
           if (pdfDocRef.current !== doc) return;
-          const neighbors = [safePage + 1, safePage - 1].filter(
+          const isNarrowViewport =
+            typeof window !== 'undefined' && window.innerWidth < 768;
+          const candidates = isNarrowViewport ? [safePage + 1] : [safePage + 1, safePage - 1];
+          const neighbors = candidates.filter(
             p => p >= 1 && p <= (doc.numPages || 1)
           );
           for (const np of neighbors) {
@@ -1318,7 +1326,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
               })
               .catch(() => undefined);
           }
-        }, 120);
+        }, 450);
       }
     } catch (err: any) {
       if (err?.name !== 'RenderingCancelledException' && !String(err?.message || '').includes('cancel')) {

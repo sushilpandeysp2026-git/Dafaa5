@@ -55,6 +55,7 @@ export interface SearchScopeDecision {
   folderIds: string[];
   folderLabels: string[];
   cleanedQuery: string;
+  lockedTargetPdfNames?: string[];
 }
 
 const DEVA_DIGITS = ['०', '१', '२', '३', '४', '५', '६', '७', '८', '९'];
@@ -114,9 +115,11 @@ export function phoneticTokensMatch(queryTok: string, targetTok: string): boolea
   return false;
 }
 
-// ---------- Cached Folder-PDF Registry Loader ----------
+// ---------- Cached Folder-PDF Registry Loader & Live Builder ----------
 let cachedRegistry: FolderPdfRegistryFile | null = null;
 let registryLoadPromise: Promise<FolderPdfRegistryFile | null> | null = null;
+let cachedLiveRegistrySig = '';
+let cachedLiveRegistry: FolderPdfRegistryFile | null = null;
 
 export function getCachedFolderPdfRegistry(): FolderPdfRegistryFile | null {
   return cachedRegistry;
@@ -142,6 +145,96 @@ export function loadFolderPdfRegistry(): Promise<FolderPdfRegistryFile | null> {
   return registryLoadPromise;
 }
 
+/**
+ * Builds/caches a unified live PDF registry across all portal folders by combining
+ * runtime `documents` with `/data/folder_pdf_registry.json` so every PDF in the portal
+ * is registered and discoverable before any search executes.
+ */
+export function buildLivePortalPdfRegistry(documents: DocumentSummary[]): FolderPdfRegistryFile {
+  const sig = `${documents.length}|${documents[0]?.path || ''}|${documents[documents.length - 1]?.path || ''}|${cachedRegistry ? 'R' : '0'}`;
+  if (cachedLiveRegistry && cachedLiveRegistrySig === sig) {
+    return cachedLiveRegistry;
+  }
+
+  const groupMap = new Map<number, FolderPdfRegistryGroup>();
+  if (cachedRegistry?.folders) {
+    for (const fg of cachedRegistry.folders) {
+      groupMap.set(fg.folderNum, {
+        ...fg,
+        pdfs: [...(fg.pdfs || [])],
+      });
+    }
+  }
+
+  const seenPaths = new Set<string>();
+  for (const fg of groupMap.values()) {
+    for (const p of fg.pdfs) {
+      if (p.path) seenPaths.add(p.path);
+    }
+  }
+
+  for (const doc of documents || []) {
+    if (!doc?.path || seenPaths.has(doc.path)) continue;
+    seenPaths.add(doc.path);
+
+    const idAscii = toAsciiDigits(String(doc.folderId || doc.folderName || '')).trim();
+    const numMatch = idAscii.match(/^(\d{1,2})/) || toAsciiDigits(doc.path).match(/^pdfs\/(\d{1,2})\./);
+    const folderNum = numMatch ? parseInt(numMatch[1], 10) : 0;
+    const folderId = doc.folderId || (folderNum > 0 ? `${toDevanagariNum(folderNum)}.` : '');
+    const safeFilename = String(doc.filename || '');
+    const cleanTitle = cleanPdfTitleForSpeech(safeFilename) || safeFilename.replace(/\.pdf$/i, '');
+    const years = Array.from(
+      new Set((toAsciiDigits(safeFilename).match(/\b(?:19|20)\d{2}\b/g) || []))
+    );
+
+    let group = groupMap.get(folderNum);
+    if (!group) {
+      const spec = FOLDER_SCOPE_SPECS.find(s => s.folderNum === folderNum);
+      group = {
+        folderNum,
+        folderId: folderId || spec?.folderId || '',
+        folderName: doc.folderName || spec?.fullLabel || '',
+        categoryKey: spec?.shortLabel || doc.folderName || 'अन्य',
+        spokenLabel: spec?.fullLabel || doc.folderName || '',
+        aliasesNe: spec ? [spec.shortLabel, spec.fullLabel] : [doc.folderName || ''],
+        aliasesEn: [],
+        phoneticAliases: [],
+        pdfs: [],
+      };
+      groupMap.set(folderNum, group);
+    }
+
+    group.pdfs.push({
+      path: doc.path,
+      filename: doc.filename,
+      cleanTitle,
+      folderId: group.folderId || folderId,
+      folderName: doc.folderName || group.folderName,
+      folderNum,
+      subfolderName: doc.subfolderName || '',
+      isPrimaryFolder: ![10, 11, 12].includes(folderNum),
+      years,
+      foldedTitle: normalizePhoneticNepali(cleanTitle),
+      foldedAliases: [normalizePhoneticNepali(doc.filename.replace(/\.pdf$/i, ''))],
+      romanAliases: [],
+      totalRows: doc.totalRows || 0,
+    });
+  }
+
+  const folders = Array.from(groupMap.values()).sort((a, b) => a.folderNum - b.folderNum);
+  const totalPdfs = folders.reduce((acc, f) => acc + f.pdfs.length, 0);
+
+  cachedLiveRegistrySig = sig;
+  cachedLiveRegistry = {
+    version: cachedRegistry?.version || 1,
+    generatedAt: cachedRegistry?.generatedAt || new Date().toISOString(),
+    totalFolders: folders.length,
+    totalPdfs,
+    folders,
+  };
+  return cachedLiveRegistry;
+}
+
 interface FolderCategoryPattern {
   folderNum: number;
   folderId: string;
@@ -159,7 +252,7 @@ const FOLDER_SCOPE_SPECS: FolderCategoryPattern[] = [
     shortLabel: 'संविधान/मुलुकी',
     fullLabel: '१. नेपालको संबिधान र मुलुकी ऐन',
     explicitFolderRx: /(?:फोल्डर\s*(?:1|१|एक|पहिलो)|folder\s*1\b|संविधान\s*फोल्डर|मुलुकी\s*फोल्डर)/iu,
-    categoryWordRx: /(?:^|[\s,।])(?:संविधान|संबिधान|मुलुकी\s*(?:ऐन|संहिता)|constitution|samvidhan|sambidhan)(?=$|[\s,।;:?!]|मा|को|का|की|भित्र|अन्तर्गत|र\b|तथा)/iu,
+    categoryWordRx: /(?:^|[\s,।+/])(?:संविधान|संबिधान|मुलुकी\s*(?:ऐन|संहिता)|constitution|samvidhan|sambidhan)(?=$|[\s,।;:?!]|मा|को|का|की|भित्र|अन्तर्गत|र\b|तथा)/iu,
     stripRx: /(?:फोल्डर\s*(?:1|१|एक|पहिलो)|folder\s*1\b)/giu,
   },
   {
@@ -168,8 +261,8 @@ const FOLDER_SCOPE_SPECS: FolderCategoryPattern[] = [
     shortLabel: 'ऐन',
     fullLabel: '२. ऐन',
     explicitFolderRx: /(?:फोल्डर\s*(?:2|२|दुई|दोस्रो)|folder\s*2\b|ऐन\s*(?:फोल्डर|फोलडर|समूह|समुह)|acts?\s*folder)/iu,
-    // Bare "ऐन" category ONLY when standalone or paired with "र नियम/संविधान" (NOT "नापजाँच ऐन" / "भूउपयोग ऐन" / "मालपोत ऐन")
-    categoryWordRx: /(?:^|[\s,।+\/])(?:ऐनहरू|ऐनहरु|ऐन)(?=(?:मा|को|का|की|भित्र|अन्तर्गत)?(?:[\s,।+\/]+(?:र|अनि|तथा|वा|र\/|,)\s*(?:नियम|नियमावली|संविधान|अध्यादेश|निर्देशिका)|[\s,।]+(?:भनेको|के|कहाँ|कति|हदबन्दी|व्यवस्था)|\s*फोल्डर|$))/iu,
+    // Matches standalone "ऐन भित्र ...", "ऐनमा ...", "ऐन अन्तर्गत ...", "ऐन र नियम ..." (without requiring specific trailing words)
+    categoryWordRx: /(?:^|[\s,।+/])(?:(?:ऐनहरू|ऐनहरु|ऐन)(?:\s*(?:मा|भित्र|अन्तर्गत))(?=$|[\s,।+/])|(?:ऐनहरू|ऐनहरु)(?=$|[\s,।+/])|ऐन(?=\s*(?:(?:र|अनि|तथा|वा|\/|,)\s*(?:नियम|नियमावली|संविधान|संबिधान|अध्यादेश|निर्देशिका)|फोल्डर|फोलडर|$)))/iu,
     stripRx: /(?:फोल्डर\s*(?:2|२|दुई|दोस्रो)|folder\s*2\b|ऐन\s*(?:फोल्डर|फोलडर))/giu,
   },
   {
@@ -178,7 +271,7 @@ const FOLDER_SCOPE_SPECS: FolderCategoryPattern[] = [
     shortLabel: 'अध्यादेश',
     fullLabel: '३. अध्यादेश',
     explicitFolderRx: /(?:फोल्डर\s*(?:3|३|तीन|तेस्रो)|folder\s*3\b|अध्यादेश\s*(?:फोल्डर|फोलडर)|ordinance\s*folder)/iu,
-    categoryWordRx: /(?:^|[\s,।+/])(?:अध्यादेशहरू|अध्यादेशहरु|अध्यादेश|ordinance)(?=(?:मा|को|का|की|भित्र|अन्तर्गत)?(?:[\s,।+/]+|\s*$))/iu,
+    categoryWordRx: /(?:^|[\s,।+/])(?:अध्यादेशहरू|अध्यादेशहरु|अध्यादेश|ordinance)(?:\s*(?:मा|को|का|की|भित्र|अन्तर्गत))?(?=$|[\s,।+/])/iu,
     stripRx: /(?:फोल्डर\s*(?:3|३|तीन|तेस्रो)|folder\s*3\b|अध्यादेश\s*(?:फोल्डर|फोलडर))/giu,
   },
   {
@@ -187,8 +280,8 @@ const FOLDER_SCOPE_SPECS: FolderCategoryPattern[] = [
     shortLabel: 'नियमावली',
     fullLabel: '४. नियमावली',
     explicitFolderRx: /(?:फोल्डर\s*(?:4|४|चार|चौथो)|folder\s*4\b|(?:नियम|नियमावली)\s*(?:फोल्डर|फोलडर)|rules?\s*folder)/iu,
-    // Match नियमावली / नियमहरू / "ऐन र नियम" / "नियममा" (avoid matching section citations like "नियम ५" or named rules "भूमि नियम २०२१")
-    categoryWordRx: /(?:^|[\s,।+/])(?:नियमावलीहरू|नियमावलीहरु|नियमावली|नियमहरू|नियमहरु|नियम(?!(?:\s*(?:नं\.?|नम्बर)?\s*[०-९0-9]+|\s*(?:२०|19)\d{2})))(?=(?:मा|को|का|की|भित्र|अन्तर्गत)?(?:[\s,।+/]+|\s*$))/iu,
+    // Match नियमावली / नियमहरू / "ऐन र नियममा" / "नियम भित्र" / "नियममा" (avoid matching section citations like "नियम ५" or named rules "भूमि नियम २०२१")
+    categoryWordRx: /(?:^|[\s,।+/])(?:(?:नियमावलीहरू|नियमावलीहरु|नियमावली|नियमहरू|नियमहरु)(?:\s*(?:मा|को|का|की|भित्र|अन्तर्गत))?|नियम(?!(?:\s*(?:नं\.?|नम्बर)?\s*[०-९0-9]+|\s*(?:२०|19)\d{2}))(?:\s*(?:मा|भित्र|अन्तर्गत)|(?=\s*(?:र|तथा|वा|\/)\s*(?:ऐन|निर्देशिका|अध्यादेश)|$)))(?=$|[\s,।+/])/iu,
     stripRx: /(?:फोल्डर\s*(?:4|४|चार|चौथो)|folder\s*4\b|(?:नियम|नियमावली)\s*(?:फोल्डर|फोलडर))/giu,
   },
   {
@@ -197,7 +290,7 @@ const FOLDER_SCOPE_SPECS: FolderCategoryPattern[] = [
     shortLabel: 'निर्देशिका',
     fullLabel: '५. निर्देशिका',
     explicitFolderRx: /(?:फोल्डर\s*(?:5|५|पाँच|पाँचौ)|folder\s*5\b|(?:निर्देशिका|कार्यविधि)\s*(?:फोल्डर|फोलडर)|directives?\s*folder)/iu,
-    categoryWordRx: /(?:^|[\s,।+/])(?:निर्देशिकाहरू|निर्देशिकाहरु|निर्देशिका|निदेशिका)(?=(?:मा|को|का|की|भित्र|अन्तर्गत)?(?:[\s,।+/]+|\s*$))/iu,
+    categoryWordRx: /(?:^|[\s,।+/])(?:निर्देशिकाहरू|निर्देशिकाहरु|निर्देशिका|निदेशिका)(?:\s*(?:मा|को|का|की|भित्र|अन्तर्गत))?(?=$|[\s,।+/])/iu,
     stripRx: /(?:फोल्डर\s*(?:5|५|पाँच|पाँचौ)|folder\s*5\b|निर्देशिका\s*(?:फोल्डर|फोलडर))/giu,
   },
   {
@@ -206,7 +299,7 @@ const FOLDER_SCOPE_SPECS: FolderCategoryPattern[] = [
     shortLabel: 'अख्तियार',
     fullLabel: '८. अख्तियार दुरुपयोग अनुसन्धान आयोग',
     explicitFolderRx: /(?:फोल्डर\s*(?:8|८|आठ|आठौँ)|folder\s*8\b|अख्तियार\s*(?:फोल्डर|फोलडर))/iu,
-    categoryWordRx: /(?:^|[\s,।])(?:अख्तियार\s*फोल्डर)(?=$|[\s,।])/iu,
+    categoryWordRx: /(?:^|[\s,।+/])अख्तियार(?:\s*(?:फोल्डर|मा|भित्र|अन्तर्गत))(?=$|[\s,।+/])/iu,
     stripRx: /(?:फोल्डर\s*(?:8|८|आठ|आठौँ)|folder\s*8\b|अख्तियार\s*(?:फोल्डर|फोलडर))/giu,
   },
   {
@@ -215,7 +308,7 @@ const FOLDER_SCOPE_SPECS: FolderCategoryPattern[] = [
     shortLabel: 'भूमि आयोग',
     fullLabel: '९. भुमि समस्या समाधान समिति',
     explicitFolderRx: /(?:फोल्डर\s*(?:9|९|नौ|नवौँ)|folder\s*9\b|(?:भूमि\s*(?:आयोग|समस्या)|समिति)\s*(?:फोल्डर|फोलडर))/iu,
-    categoryWordRx: /(?:^|[\s,।])(?:भूमि\s*आयोग\s*फोल्डर|समिति\s*फोल्डर)(?=$|[\s,।])/iu,
+    categoryWordRx: /(?:^|[\s,।+/])(?:भूमि\s*आयोग|भुमि\s*आयोग|भूमि\s*समस्या\s*समाधान\s*समिति|समिति\s*फोल्डर)(?:\s*(?:मा|भित्र|अन्तर्गत|फोल्डर))?(?=$|[\s,।+/])/iu,
     stripRx: /(?:फोल्डर\s*(?:9|९|नौ|नवौँ)|folder\s*9\b|(?:भूमि\s*आयोग|समिति)\s*(?:फोल्डर|फोलडर))/giu,
   },
   {
@@ -224,7 +317,7 @@ const FOLDER_SCOPE_SPECS: FolderCategoryPattern[] = [
     shortLabel: 'कानुनी संगालो',
     fullLabel: '१०. कानुनी संगालो',
     explicitFolderRx: /(?:फोल्डर\s*(?:10|१०|दश|दशौँ)|folder\s*10\b|(?:कानुनी\s*)?(?:संगालो|सङ्गालो)\s*(?:फोल्डर|फोलडर))/iu,
-    categoryWordRx: /(?:कानुनी\s*(?:संगालो|सङ्गालो))/iu,
+    categoryWordRx: /(?:कानुनी\s*(?:संगालो|सङ्गालो)|(?:^|[\s,।+/])(?:संगालो|सङ्गालो)\s*(?:मा|भित्र|अन्तर्गत))/iu,
     stripRx: /(?:फोल्डर\s*(?:10|१०|दश|दशौँ)|folder\s*10\b)/giu,
   },
   {
@@ -233,7 +326,7 @@ const FOLDER_SCOPE_SPECS: FolderCategoryPattern[] = [
     shortLabel: 'जोड्नुपर्ने कानुन',
     fullLabel: '११. जोड्नु पर्ने कानुन',
     explicitFolderRx: /(?:फोल्डर\s*(?:11|११|एघार)|folder\s*11\b|जोड्नुपर्ने\s*(?:कानुन|फोल्डर))/iu,
-    categoryWordRx: /(?:जोड्नु\s*पर्ने\s*कानुन)/iu,
+    categoryWordRx: /(?:जोड्नु\s*पर्ने\s*कानुन|जोड्नुपर्ने\s*कानुन)/iu,
     stripRx: /(?:फोल्डर\s*(?:11|११|एघार)|folder\s*11\b)/giu,
   },
   {
@@ -242,7 +335,7 @@ const FOLDER_SCOPE_SPECS: FolderCategoryPattern[] = [
     shortLabel: 'मालपोत नापी',
     fullLabel: '१२. मालपोत नापी सम्बन्धि ऐन नियम निर्देशिका कार्यविधि',
     explicitFolderRx: /(?:फोल्डर\s*(?:12|१२|बाह्र)|folder\s*12\b|मालपोत\s*नापी\s*(?:फोल्डर|फोलडर))/iu,
-    categoryWordRx: /(?:मालपोत\s*नापी\s*फोल्डर)/iu,
+    categoryWordRx: /(?:मालपोत\s*नापी\s*(?:फोल्डर|मा|भित्र))/iu,
     stripRx: /(?:फोल्डर\s*(?:12|१२|बाह्र)|folder\s*12\b)/giu,
   },
   {
@@ -251,41 +344,51 @@ const FOLDER_SCOPE_SPECS: FolderCategoryPattern[] = [
     shortLabel: 'पुर्जा प्रक्रिया',
     fullLabel: '१३. जिल्ला समिति पुर्जा बाँड्ने प्रक्रिया',
     explicitFolderRx: /(?:फोल्डर\s*(?:13|१३|तेह्र)|folder\s*13\b|(?:पुर्जा|जिल्ला\s*समिति)\s*(?:फोल्डर|फोलडर))/iu,
-    categoryWordRx: /(?:जिल्ला\s*समितिले?\s*पुर्जा\s*बाँड्ने\s*प्रक्रिया)/iu,
+    categoryWordRx: /(?:जिल्ला\s*समितिले?\s*पुर्जा\s*बाँड्ने\s*प्रक्रिया|पुर्जा\s*प्रक्रिया\s*(?:मा|भित्र))/iu,
     stripRx: /(?:फोल्डर\s*(?:13|१३|तेह्र)|folder\s*13\b)/giu,
   },
 ];
 
 // Named-title nouns that immediately precede ऐन/नियमावली/अध्यादेश/निर्देशिका in Tier-1 PDF titles
 const NAMED_TITLE_MODIFIER_BEFORE_TYPE =
-  /(?:जग्गा|नापजाँच|नाप\s*जाँच|भूमि|भुमि|मालपोत|भूउपयोग|भ्रष्टाचार|निजामती|वन|राष्ट्रिय|निकुञ्ज|मुलुकी|देवानी|अपराध|फौजदारी|गुठी|बिर्ता|उखडा|स्थानीय|प्रशासन|नेपाल|खास|सहकारी|सुरक्षा|आयकर)\s+(?:सम्बन्धी\s+|संशोधन\s+|निवारण\s+|सेवा\s+|संरक्षण\s+|व्यवस्था\s+|प्रशासन\s+|गर्ने\s+)?(?:\([^)]*\)\s*)?(?:ऐन|नियमावली|नियमहरू|नियमहरु|नियम|निर्देशिका|अध्यादेश)/iu;
+  /(?:जग्गा|नापजाँच|नाप\s*जाँच|भूमि|भुमि|मालपोत|भूउपयोग|भ्रष्टाचार|निजामती|वन|राष्ट्रिय|निकुञ्ज|मुलुकी|देवानी|अपराध|फौजदारी|गुठी|बिर्ता|उखडा|स्थानीय|प्रशासन|नेपाल|खास|सहकारी|सुरक्षा|आयकर|नागरिकता|प्रमाण|सुशासन|विद्युतीय|सरकारी|खरीद|निर्वाचन|राजस्व|कर|सम्पत्ति|श्रम|बैंकिङ|अधिकार|सूचना)\s+(?:सम्बन्धी\s+|संशोधन\s+|निवारण\s+|सेवा\s+|संरक्षण\s+|व्यवस्था\s+|प्रशासन\s+|गर्ने\s+|सञ्चालन\s+|संचालन\s+|कारोबार\s+)?(?:\([^)]*\)\s*)?(?:ऐन|नियमावली|नियमहरू|नियमहरु|नियम|निर्देशिका|अध्यादेश)/iu;
 
 /**
  * 4-Tier Phonetic Scope Lock BEFORE searching sections:
- * - Tier 1: Single specific PDF locked
- * - Tier 2: Single folder locked ("ऐन फोल्डर", "नियमावलीमा", "फोल्डर ४")
+ * - Tier 1: One or more explicitly named PDFs locked
+ * - Tier 2: Single folder locked ("ऐन भित्र हेर्नुस्", "नियमावलीमा", "फोल्डर ४")
  * - Tier 3: Multi-folder union locked ("ऐन र नियम", "संविधान, ऐन र नियमावली")
- * - Tier 4: Global All-84-PDF fallback ("सबै ८४ PDF")
+ * - Tier 4: Global All-Portal PDF fallback ("सबै X PDF")
  */
 export function detectSearchScope4Tier(params: {
   transcript: string;
   totalPdfCount?: number;
   lockedTargetPdfName?: string;
+  lockedTargetPdfNames?: string[];
   lockedFolderFromAlias?: { folderId: string; labelNe: string } | null;
 }): SearchScopeDecision {
   const raw = (params.transcript || '').trim();
   const normalizedWithDigits = toAsciiDigits(nepaliWordsToDigits(raw.normalize('NFC')));
-  const totalPdfs = Math.max(84, params.totalPdfCount || 84);
+  const totalPdfs = Math.max(1, params.totalPdfCount || 84);
 
-  // Tier 1: Explicit single PDF already matched cleanly
-  if (params.lockedTargetPdfName) {
-    const cleanPdf = cleanPdfTitleForSpeech(params.lockedTargetPdfName) || params.lockedTargetPdfName;
+  // Tier 1: One or multiple explicit named PDFs already matched cleanly
+  const targetNames =
+    Array.isArray(params.lockedTargetPdfNames) && params.lockedTargetPdfNames.length > 0
+      ? params.lockedTargetPdfNames
+      : params.lockedTargetPdfName
+      ? [params.lockedTargetPdfName]
+      : [];
+  if (targetNames.length > 0) {
+    const cleanLabels = Array.from(
+      new Set(targetNames.map(n => cleanPdfTitleForSpeech(n) || n).filter(Boolean))
+    );
     return {
       tier: 1,
-      scopeBadge: cleanPdf,
+      scopeBadge: cleanLabels.length > 1 ? cleanLabels.join(' + ') : cleanLabels[0] || '',
       folderIds: [],
-      folderLabels: [cleanPdf],
+      folderLabels: cleanLabels,
       cleanedQuery: raw,
+      lockedTargetPdfNames: cleanLabels,
     };
   }
 
@@ -302,11 +405,10 @@ export function detectSearchScope4Tier(params: {
     // For generic category words (ऐन, नियम/नियमावली, अध्यादेश, निर्देशिका),
     // treat as folder filter when NOT attached to a named Act/Rules title (or when combined with another category like "ऐन र नियम")
     if (spec.categoryWordRx.test(normalizedWithDigits)) {
-      const isCompoundCategoryPair = /(?:ऐन\s*(?:र|तथा|,)\s*(?:नियम|नियमावली)|(?:संविधान|संबिधान)\s*(?:र|तथा|,)\s*(?:ऐन|नियम|नियमावली)|(?:नियम|नियमावली)\s*(?:र|तथा|,)\s*(?:निर्देशिका|ऐन))/iu.test(
+      const isCompoundCategoryPair = /(?:ऐन\s*(?:र|अनि|तथा|,)\s*(?:नियम|नियमावली)|(?:संविधान|संबिधान)\s*(?:र|अनि|तथा|,)\s*(?:ऐन|नियम|नियमावली)|(?:नियम|नियमावली)\s*(?:र|अनि|तथा|,)\s*(?:निर्देशिका|ऐन|अध्यादेश))/iu.test(
         normalizedWithDigits
       );
       if (isCompoundCategoryPair || !hasNamedTitleModifier) {
-        // Avoid accidentally locking "संविधान" to Folder 1 if user only said "संविधानमा..." -> let PDF/constitution matching work inside Folder 1 cleanly
         matchedSpecs.push(spec);
       }
     }
@@ -317,16 +419,17 @@ export function detectSearchScope4Tier(params: {
     for (const s of specs) {
       out = out.replace(s.stripRx, ' ');
     }
-    // Strip leading or trailing scope connector phrases like "संविधान, ऐन र नियममा", "नियमावलीमा", "ऐनमा"
+    // Strip leading or trailing scope connector phrases like "संविधान, ऐन र नियममा", "ऐन भित्र हेर्नुस्", "नियमावलीमा"
     out = out
       .replace(
-        /^\s*(?:(?:संविधान|संबिधान|ऐन(?:हरू|हरु)?|नियम(?:हरू|हरु)?|नियमावली(?:हरू|हरु)?|अध्यादेश(?:हरू|हरु)?|निर्देशिका(?:हरू|हरु)?|मुलुकी\s*ऐन)(?:\s*(?:,|र|अनि|तथा|वा|\/|\+)\s*|\s+))*(?:संविधान|संबिधान|ऐन(?:हरू|हरु)?|नियम(?:हरू|हरु)?|नियमावली(?:हरू|हरु)?|अध्यादेश(?:हरू|हरु)?|निर्देशिका(?:हरू|हरु)?)(?:\s*(?:मा|भित्र|अन्तर्गत|को|का|की))+\s*/iu,
+        /^\s*(?:(?:संविधान|संबिधान|ऐन(?:हरू|हरु)?|नियम(?:हरू|हरु)?|नियमावली(?:हरू|हरु)?|अध्यादेश(?:हरू|हरु)?|निर्देशिका(?:हरू|हरु)?|मुलुकी\s*ऐन|अख्तियार|भूमि\s*आयोग|संगालो|सङ्गालो)(?:\s*(?:,|र|अनि|तथा|वा|\/|\+)\s*|\s+))*(?:संविधान|संबिधान|ऐन(?:हरू|हरु)?|नियम(?:हरू|हरु)?|नियमावली(?:हरू|हरु)?|अध्यादेश(?:हरू|हरु)?|निर्देशिका(?:हरू|हरु)?|अख्तियार|भूमि\s*आयोग|संगालो|सङ्गालो)(?:\s*(?:मा|भित्र|अन्तर्गत|को|का|की))+(?:\s*(?:हेर्नुस्|हेर्नुहोस्|हेर|खोज्नुहोस्|खोज|भन्नुहोस्|बताउनुहोस्|देखाउनुहोस्))*\s*/iu,
         ' '
       )
       .replace(
-        /\s*(?:संविधान|संबिधान|ऐन(?:हरू|हरु)?|नियम(?:हरू|हरु)?|नियमावली(?:हरू|हरु)?|अध्यादेश(?:हरू|हरु)?|निर्देशिका(?:हरू|हरु)?)\s*(?:र|तथा|\/|\+)?\s*(?:नियम(?:हरू|हरु)?|नियमावली(?:हरू|हरु)?|ऐन(?:हरू|हरु)?)?\s*(?:मा|भित्र|अन्तर्गत)\s*$/iu,
+        /\s*(?:संविधान|संबिधान|ऐन(?:हरू|हरु)?|नियम(?:हरू|हरु)?|नियमावली(?:हरू|हरु)?|अध्यादेश(?:हरू|हरु)?|निर्देशिका(?:हरू|हरु)?)\s*(?:र|अनि|तथा|\/|\+)?\s*(?:नियम(?:हरू|हरु)?|नियमावली(?:हरू|हरु)?|ऐन(?:हरू|हरु)?)?\s*(?:मा|भित्र|अन्तर्गत)(?:\s*(?:हेर्नुस्|हेर्नुहोस्|हेर|खोज्नुहोस्|खोज|भन्नुहोस्|बताउनुहोस्|देखाउनुहोस्))*\s*$/iu,
         ' '
       )
+      .replace(/^\s*(?:हेर्नुस्|हेर्नुहोस्|हेर|खोज्नुहोस्|खोज)\s+/iu, ' ')
       .replace(/\s+/g, ' ')
       .trim();
     return out || qText;
@@ -359,7 +462,7 @@ export function detectSearchScope4Tier(params: {
     };
   }
 
-  // Tier 4: Global All-84-PDF search
+  // Tier 4: Global All-Portal PDF search
   return {
     tier: 4,
     scopeBadge: `सबै ${toDevanagariNum(totalPdfs)} PDF`,

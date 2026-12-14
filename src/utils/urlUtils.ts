@@ -94,8 +94,8 @@ export function expandPdfPathAliases(pdfPath: string): string[] {
 
 /**
  * Robust candidate URLs in priority order for loading PDF documents:
- * 1. Express / Vercel API streaming proxy (/api/pdf-proxy?path=...) - resolves aliases, Sangalo slicing, Range/206 & GitHub fallback with guaranteed PDF headers
- * 2. Direct static assets on same origin (/pdfs/...) using canonical + alias paths
+ * 1. Direct static assets on Vercel Edge CDN / Vite (/pdfs/...) using canonical + disk alias paths (0ms cold start, native HTTP 206 Range)
+ * 2. Express / Vercel API streaming proxy (/api/pdf-proxy?path=...) - resolves Sangalo slicing, dynamic GitHub-synced PDFs & edge cases
  * 3. Remote GitHub Raw URLs with CORS enabled (*)
  */
 export function getPdfCandidateUrls(pdfPath: string): string[] {
@@ -114,12 +114,9 @@ export function getPdfCandidateUrls(pdfPath: string): string[] {
     return candidates;
   }
 
-  // 1. Express / backend proxy FIRST: prevents missing static /pdfs/* from returning 200 HTML SPA fallback
-  candidates.push(proxyUrl);
-
   const aliases = expandPdfPathAliases(rel);
 
-  // 2. Direct static assets (prioritize corrected disk aliases first, then exact rel)
+  // 1. Direct static assets FIRST (prioritize corrected disk aliases first, then exact rel)
   const sortedAliases = [...aliases].sort((a, b) => {
     const aDiskLikely =
       a.includes('१. संबिधान र मुलुकी संहिता/') ||
@@ -137,6 +134,9 @@ export function getPdfCandidateUrls(pdfPath: string): string[] {
     const staticUrl = toStaticPdfUrl(alias);
     if (staticUrl) candidates.push(staticUrl);
   }
+
+  // 2. Express / Vercel API proxy fallback (handles custom/GitHub-synced PDFs not yet in static /public)
+  candidates.push(proxyUrl);
 
   // 3. Remote GitHub Raw URLs (CORS *) as final resilient fallback
   for (const alias of sortedAliases) {

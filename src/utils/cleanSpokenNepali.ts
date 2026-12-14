@@ -1002,11 +1002,480 @@ function trimCleanlyAtSentenceBoundary(text: string, maxChars: number): string {
   return `${cut.slice(0, snapIdx).replace(/[,\s।]+$/, '')}।`;
 }
 
+const NEPALI_SIMPLE_SUFFIXES = [
+  'हरूलाई',
+  'हरुलाई',
+  'हरूको',
+  'हरुको',
+  'हरूमा',
+  'हरुमा',
+  'हरूबाट',
+  'हरुबाट',
+  'हरूले',
+  'हरुले',
+  'हरू',
+  'हरु',
+  'भित्रका',
+  'भित्रको',
+  'अन्तर्गतका',
+  'अन्तर्गतको',
+  'सम्बन्धी',
+  'सम्बन्धि',
+  'बमोजिमको',
+  'बमोजिम',
+  'अनुसारको',
+  'अनुसार',
+  'पर्दछ',
+  'नुपर्छ',
+  'सक्नेछ',
+  'हुनेछ',
+  'गर्नेछ',
+  'गरिनेछ',
+  'गर्नुपर्ने',
+  'पाउनेछ',
+  'लाई',
+  'बाट',
+  'द्वारा',
+  'सँग',
+  'संग',
+  'माथि',
+  'मध्ये',
+  'को',
+  'का',
+  'की',
+  'मा',
+  'ले',
+  'ने',
+  'ए',
+  'ई',
+  'ी',
+];
+
+function stemNepaliTokenForUpdafa(token: string): string {
+  let t = foldForMatch(token);
+  if (!t || t.length <= 3) return t;
+  for (const suf of NEPALI_SIMPLE_SUFFIXES) {
+    const fSuf = foldForMatch(suf);
+    if (fSuf && t.length > fSuf.length + 2 && t.endsWith(fSuf)) {
+      t = t.slice(0, t.length - fSuf.length);
+      break;
+    }
+  }
+  return t;
+}
+
+const COLLOQUIAL_UPDAFA_SYNONYM_GROUPS: string[][] = [
+  ['जग्गा', 'जमिन', 'भूमि', 'भुमि', 'खेत', 'पाखो', 'घडेरी'],
+  ['पैसा', 'शुल्क', 'दस्तुर', 'रकम', 'कर', 'राजस्व', 'तिर्नुपर्ने', 'फि'],
+  ['सजाय', 'दण्ड', 'कैद', 'जेल', 'थुना', 'जरिवाना', 'बिगो'],
+  ['हदबन्दी', 'सीमा', 'बिघा', 'रोपनी', 'अधिकतम', 'क्षेत्रफल', 'कट्ठा'],
+  ['म्याद', 'हदम्याद', 'दिन', 'महिना', 'वर्ष', 'अवधि', 'समयावधि', 'कहिले'],
+  ['निवेदन', 'दरखास्त', 'उजुरी', 'पुनरावेदन', 'निवेदक', 'दावी', 'दाबी'],
+  ['कार्यालय', 'मालपोत', 'नापी', 'अड्डा', 'निकाय', 'समिति', 'अधिकारी', 'प्रमुख'],
+  ['रोक्का', 'फुकुवा', 'बन्धक', 'दृष्टिबन्धक', 'लिलाम'],
+  ['रजिस्ट्रेसन', 'रजिष्ट्रेशन', 'दर्ता', 'पास', 'लिखत', 'नामसारी', 'दाखिल', 'खारेज'],
+  ['कित्ताकाट', 'कित्ता', 'नक्सा', 'नापजाँच', 'नाप', 'साँध', 'सिमाना'],
+  ['मोही', 'तलसिंग', 'तल्सिङ', 'कूत', 'बाली', 'बाँडफाँड'],
+  ['सुकुम्बासी', 'अव्यवस्थित', 'बसोबासी', 'पुर्जा', 'लालपुर्जा', 'धनीपुर्जा'],
+  ['परिभाषा', 'भन्नाले', 'अर्थ', 'अभिप्राय', 'भनेको'],
+];
+
+const COLLOQUIAL_SYNONYM_MAP = (() => {
+  const map = new Map<string, string[]>();
+  for (const grp of COLLOQUIAL_UPDAFA_SYNONYM_GROUPS) {
+    const folded = grp.map(w => stemNepaliTokenForUpdafa(w)).filter(Boolean);
+    for (const f of folded) {
+      const others = folded.filter(o => o !== f);
+      const prev = map.get(f) || [];
+      map.set(f, Array.from(new Set([...prev, ...others])));
+    }
+  }
+  return map;
+})();
+
+/**
+ * Fallback parser when a dafa has inline "(१) ...", "(२) ..." clauses in `updafaSummary` or `summaryNepali`
+ * without a pre-populated `updafaItems` array of >= 2 items.
+ */
+export function parseInlineUpdafaItemsFallback(
+  updafaSummary?: string,
+  summaryNepali?: string
+): UpdafaSummaryItem[] {
+  const combined = [String(updafaSummary || '').trim(), String(summaryNepali || '').trim()]
+    .filter(Boolean)
+    .join('\n');
+  if (!combined) return [];
+
+  // Match starts of "(१)", "(२)", "उपदफा (१)", "उपधारा १", "(१क)" at line/sentence start or after '।'
+  const markerRe =
+    /(?:^|\n|(?<=।)\s*)(?:(?:उपदफा|उपधारा)\s*)?(\([०-९0-9]+[क-ह]?\)|(?:उपदफा|उपधारा)\s*[०-९0-9]+[क-ह]?)\s*[:.\-–—]?\s*/g;
+  const matches = Array.from(combined.matchAll(markerRe));
+  if (matches.length < 2) return [];
+
+  const items: UpdafaSummaryItem[] = [];
+  const seenNums = new Set<string>();
+  for (let i = 0; i < matches.length; i++) {
+    const m = matches[i];
+    if (typeof m.index !== 'number') continue;
+    const rawLbl = (m[1] || '').trim();
+    const numKey = convertDevaDigitsToAscii(rawLbl).replace(/[^\da-z\u0915-\u0939]/gi, '');
+    if (!numKey || seenNums.has(numKey)) continue;
+    seenNums.add(numKey);
+
+    const start = m.index + m[0].length;
+    const end = i + 1 < matches.length && typeof matches[i + 1].index === 'number'
+      ? matches[i + 1].index!
+      : combined.length;
+    const bodyRaw = combined.slice(start, end).replace(/\s+/g, ' ').trim();
+    if (bodyRaw.length < 12) continue;
+
+    // Extract optional short clause title before ':' (e.g. "रोक्का राख्ने प्रक्रिया: ...")
+    let clauseTitle = '';
+    let clauseBody = bodyRaw;
+    const colonMatch = bodyRaw.match(/^([^।:]{3,55}):\s*(.+)$/);
+    if (colonMatch && colonMatch[1] && colonMatch[2].length >= 12) {
+      clauseTitle = colonMatch[1].trim();
+      clauseBody = colonMatch[2].trim();
+    }
+
+    items.push({
+      label: rawLbl,
+      title: clauseTitle,
+      summaryNepali: clauseBody,
+    });
+  }
+  return items;
+}
+
+export interface PinpointUpdafaCandidate {
+  item: UpdafaSummaryItem;
+  idx: number;
+  score: number;
+  titleMatched: boolean;
+  niceLabel: string;
+  cleanTitle: string;
+  bodyText: string;
+}
+
+export interface PinpointUpdafaSelectionResult {
+  picked: PinpointUpdafaCandidate[];
+  allCandidates: PinpointUpdafaCandidate[];
+  wantsAllUpdafas: boolean;
+  isSinglePinpoint: boolean;
+  requestedExplicitly: boolean;
+}
+
+/**
+ * Scores every उपदफा/उपधारा using its `title`, `label`, `summaryNepali`, `obligations`,
+ * Nepali stem overlap, colloquial synonyms, and question intent cues so that if the user's
+ * question belongs to ONE specific उपदफा (out of e.g. 6), ONLY that matching उपदफा is selected.
+ */
+export function selectPinpointUpdafasForQuestion(params: {
+  queryText: string;
+  analyzedQuery?: AnalyzedLegalQuery;
+  updafaItems?: UpdafaSummaryItem[];
+  updafaSummary?: string;
+  summaryNepali?: string;
+  subUnitWord?: string;
+}): PinpointUpdafaSelectionResult {
+  const subUnitWord = params.subUnitWord || 'उपदफा';
+  const rawList = Array.isArray(params.updafaItems) ? params.updafaItems : [];
+  const substantiveRaw = rawList.filter(u => {
+    const s = String(u?.summaryNepali || u?.title || '').trim();
+    return s.length > 10;
+  });
+
+  const effectiveList =
+    substantiveRaw.length >= 2
+      ? substantiveRaw
+      : (() => {
+          const parsedInline = parseInlineUpdafaItemsFallback(params.updafaSummary, params.summaryNepali);
+          return parsedInline.length >= 2 ? parsedInline : substantiveRaw;
+        })();
+
+  const qRaw = String(params.queryText || '').trim();
+  const wantsAllUpdafas =
+    /(?:सबै\s*(?:उपदफा|उपधारा|खण्ड|बुँदा)|पूरा\s*(?:दफा|धारा|विवरण|सारांश)|complete\s*(?:section|details?)|all\s*(?:subsections?|clauses?))/iu.test(
+      qRaw
+    );
+
+  // Extract subject/focus tokens from analyzedQuery OR fallback to tokenizing queryText
+  const STOPWORDS = new Set([
+    'के', 'हो', 'छ', 'छन्', 'हुन्', 'र', 'तथा', 'वा', 'अथवा', 'मा', 'को', 'का', 'की', 'लाई',
+    'बाट', 'द्वारा', 'भने', 'भनेर', 'गर्ने', 'गर्न', 'गरिने', 'हुने', 'कति', 'कहाँ', 'कसरी',
+    'कहिले', 'कुन', 'कसले', 'कसको', 'कस्ता', 'कस्तो', 'भन्नाले', 'अनुसार', 'बमोजिम', 'सम्बन्धी',
+    'व्यवस्था', 'प्रावधान', 'बारेमा', 'बारे', 'बताउनुहोस्', 'भन्नुहोस्', 'हेर्नुस्', 'हेर्नुहोस्',
+    'ऐन', 'नियम', 'नियमावली', 'संविधान', 'संबिधान', 'दफा', 'धारा', 'उपदफा', 'उपधारा',
+  ]);
+
+  const rawSubjectTokens =
+    params.analyzedQuery && params.analyzedQuery.subjectTokens.length > 0
+      ? params.analyzedQuery.subjectTokens
+      : foldForMatch(qRaw)
+          .split(/\s+/)
+          .filter(t => t.length >= 2 && !STOPWORDS.has(t) && !/^\d+$/.test(t));
+
+  const subjectStems = Array.from(
+    new Set(rawSubjectTokens.map(stemNepaliTokenForUpdafa).filter(t => t.length >= 2))
+  );
+  const subjectFoldedPhrase = foldForMatch(
+    params.analyzedQuery?.subjectPhrase || rawSubjectTokens.join(' ')
+  );
+  const focusStems = Array.from(
+    new Set(
+      (params.analyzedQuery?.intentFocusKeywords || [])
+        .map(stemNepaliTokenForUpdafa)
+        .filter(t => t.length >= 2)
+    )
+  );
+
+  const buildCandidate = (item: UpdafaSummaryItem, idx: number, score: number, titleMatched: boolean): PinpointUpdafaCandidate => {
+    const rawLbl = String(item.label || '').trim();
+    const rawTitle = String(item.title || '').trim();
+    const cleanLbl = rawLbl.replace(/[()]/g, '').trim();
+    const niceLabel =
+      cleanLbl && !/मूल\s*प्रावधान/i.test(cleanLbl)
+        ? /(?:उपदफा|उपधारा|खण्ड)/i.test(cleanLbl)
+          ? cleanLbl
+          : `${subUnitWord} ${cleanLbl}`
+        : `${subUnitWord} ${convertAsciiDigitsToDevanagari(String(idx + 1))}`;
+
+    const normNice = normalizeForSpeechComparison(niceLabel);
+    const normTitle = normalizeForSpeechComparison(rawTitle);
+    const cleanTitle =
+      rawTitle &&
+      normTitle !== normNice &&
+      normTitle !== normalizeForSpeechComparison(rawLbl)
+        ? rawTitle
+        : '';
+
+    let bodyText = String(item.summaryNepali || '').trim();
+    const numMatch = convertDevaDigitsToAscii(rawLbl).match(/([0-9]+[क-ह]?)/);
+    if (numMatch && bodyText) {
+      const numDeva = escapeRegExp(convertAsciiDigitsToDevanagari(numMatch[1]));
+      const numAscii = escapeRegExp(numMatch[1]);
+      const numAny = numDeva === numAscii ? numDeva : `(?:${numDeva}|${numAscii})`;
+      bodyText = bodyText
+        .replace(
+          new RegExp(
+            `^(?:(?:उपधारा|उपदफा|खण्ड)\\s*\\(?\\s*${numAny}\\s*\\)?|\\(\\s*${numAny}\\s*\\)|${numAny}\\s*[.)])\\s*(?:मा|को|अनुसार)?\\s*[,:\\-–—]*\\s*`,
+            'i'
+          ),
+          ''
+        )
+        .trim();
+    }
+    if (!bodyText && cleanTitle) bodyText = cleanTitle;
+
+    return {
+      item,
+      idx,
+      score,
+      titleMatched,
+      niceLabel,
+      cleanTitle,
+      bodyText,
+    };
+  };
+
+  if (effectiveList.length === 0) {
+    return {
+      picked: [],
+      allCandidates: [],
+      wantsAllUpdafas,
+      isSinglePinpoint: false,
+      requestedExplicitly: false,
+    };
+  }
+
+  // Check explicit requested उपदफा / उपधारा number
+  const reqNumRaw =
+    params.analyzedQuery?.requestedUpdafaNum ||
+    convertDevaDigitsToAscii(qRaw).match(/(?:उपदफा|उपधारा|उप-दफा|उप-धारा)\s*\(?\s*(\d+[क-ह]?)\s*\)?/iu)?.[1] ||
+    '';
+
+  if (reqNumRaw) {
+    const wantNum = convertDevaDigitsToAscii(reqNumRaw).toLowerCase();
+    const exactHitIdx = effectiveList.findIndex(u => {
+      const lbl = convertDevaDigitsToAscii(`${u.label || ''} ${u.title || ''}`).toLowerCase();
+      return (
+        lbl === wantNum ||
+        new RegExp(`(?:^|\\(|\\s)${escapeRegExp(wantNum)}(?:\\)|\\s|$)`).test(lbl)
+      );
+    });
+    if (exactHitIdx >= 0) {
+      const cand = buildCandidate(effectiveList[exactHitIdx], exactHitIdx, 1000, true);
+      return {
+        picked: [cand],
+        allCandidates: effectiveList.map((u, idx) =>
+          buildCandidate(u, idx, idx === exactHitIdx ? 1000 : 0, idx === exactHitIdx)
+        ),
+        wantsAllUpdafas: false,
+        isSinglePinpoint: true,
+        requestedExplicitly: true,
+      };
+    }
+  }
+
+  const intent = params.analyzedQuery?.intent;
+  const isFeeOrPenaltyQuery =
+    intent === 'penalty' ||
+    /(?:दस्तुर|शुल्क|पैसा|रकम|जरिवाना|कैद|सजाय|दण्ड|बिगो|हजार|लाख)/iu.test(qRaw);
+  const isDeadlineQuery =
+    intent === 'limit_time' ||
+    /(?:म्याद|हदम्याद|दिन|महिना|वर्ष|कति\s*(?:दिन|समय|अवधि)|कहिले\s*सम्म)/iu.test(qRaw);
+  const isLimitQuery =
+    /(?:हदबन्दी|बिघा|रोपनी|कट्ठा|वर्ग\s*मिटर|कति\s*(?:जग्गा|हद|सीमा|क्षेत्रफल))/iu.test(qRaw);
+
+  const allCandidates: PinpointUpdafaCandidate[] = effectiveList.map((u, idx) => {
+    const titleFold = foldForMatch(u.title || '');
+    const titleStems = titleFold
+      .split(/\s+/)
+      .map(stemNepaliTokenForUpdafa)
+      .filter(Boolean);
+    const bodyTextRaw = `${u.summaryNepali || ''} ${(u.obligations || []).join(' ')}`;
+    const bodyFold = foldForMatch(bodyTextRaw);
+    const bodyWordsFold = bodyFold.split(/\s+/).filter(Boolean);
+    const bodyStems = new Set(bodyWordsFold.map(stemNepaliTokenForUpdafa).filter(Boolean));
+    const fullFold = `${titleFold} ${bodyFold}`.trim();
+
+    let score = 0;
+    let titleHitCount = 0;
+    let bodyHitCount = 0;
+
+    if (subjectFoldedPhrase && subjectFoldedPhrase.length >= 4) {
+      if (titleFold.includes(subjectFoldedPhrase)) {
+        score += 180;
+        titleHitCount += 2;
+      } else if (bodyFold.includes(subjectFoldedPhrase)) {
+        score += 95;
+      }
+    }
+
+    for (const stem of subjectStems) {
+      const inTitle =
+        titleFold.includes(stem) || titleStems.some(ts => ts === stem || (stem.length >= 4 && ts.includes(stem)));
+      const inBody =
+        bodyFold.includes(stem) || bodyStems.has(stem) || bodyWordsFold.some(bw => stem.length >= 4 && bw.includes(stem));
+
+      if (inTitle) {
+        score += 75;
+        titleHitCount++;
+      }
+      if (inBody) {
+        score += 36;
+        bodyHitCount++;
+      }
+
+      if (!inTitle && !inBody) {
+        const syns = COLLOQUIAL_SYNONYM_MAP.get(stem) || [];
+        const synInTitle = syns.some(syn => titleFold.includes(syn) || titleStems.includes(syn));
+        const synInBody = syns.some(syn => bodyFold.includes(syn) || bodyStems.has(syn));
+        if (synInTitle) {
+          score += 48;
+          titleHitCount++;
+        } else if (synInBody) {
+          score += 24;
+          bodyHitCount++;
+        }
+      }
+    }
+
+    for (const fStem of focusStems) {
+      if (titleFold.includes(fStem) || titleStems.includes(fStem)) {
+        score += 42;
+      } else if (bodyFold.includes(fStem) || bodyStems.has(fStem)) {
+        score += 22;
+      }
+    }
+
+    if (isFeeOrPenaltyQuery && /(?:रुपैयाँ|रुपैया|जरिवाना|कैद|दण्ड|दस्तुर|शुल्क|हजार|लाख|[०-९0-9]+\s*(?:प्रतिशत|%|दिन|महिना|वर्ष))/.test(bodyTextRaw)) {
+      score += 24;
+    }
+    if (isDeadlineQuery && /(?:[०-९0-9]+\s*(?:दिन|महिना|वर्ष)|म्याद|हदम्याद|भित्र)/.test(bodyTextRaw)) {
+      score += 24;
+    }
+    if (isLimitQuery && /(?:बिघा|रोपनी|कट्ठा|हदबन्दी|वर्ग\s*मिटर)/.test(bodyTextRaw)) {
+      score += 24;
+    }
+
+    if (subjectStems.length >= 2 && titleHitCount + bodyHitCount >= Math.min(subjectStems.length, 3)) {
+      score += 35;
+    }
+
+    if (score === 0 && idx === 0) {
+      score = 4;
+    }
+
+    return buildCandidate(u, idx, score, titleHitCount > 0);
+  });
+
+  const ranked = [...allCandidates].sort((a, b) => b.score - a.score || a.idx - b.idx);
+
+  if (wantsAllUpdafas) {
+    return {
+      picked: allCandidates,
+      allCandidates,
+      wantsAllUpdafas: true,
+      isSinglePinpoint: false,
+      requestedExplicitly: false,
+    };
+  }
+
+  const top1 = ranked[0];
+  const top2 = ranked[1];
+
+  if (!top2 || top1.score >= 28) {
+    const clearTitleLead =
+      top1.titleMatched && (!top2 || !top2.titleMatched || top1.score >= top2.score * 1.12);
+    const clearScoreMargin =
+      !top2 ||
+      top2.score < 24 ||
+      top1.score >= top2.score + 20 ||
+      top1.score >= top2.score * 1.28;
+
+    if (!top2 || clearTitleLead || clearScoreMargin) {
+      // Strictly isolate ONLY the single matching updafa!
+      return {
+        picked: [top1],
+        allCandidates,
+        wantsAllUpdafas: false,
+        isSinglePinpoint: true,
+        requestedExplicitly: false,
+      };
+    }
+
+    // Two updafas genuinely tie on the exact question — return only those 2 in document order
+    const pair = [top1, top2].sort((a, b) => a.idx - b.idx);
+    return {
+      picked: pair,
+      allCandidates,
+      wantsAllUpdafas: false,
+      isSinglePinpoint: false,
+      requestedExplicitly: false,
+    };
+  }
+
+  // Fallback when query tokens didn't strongly match any specific updafa: return top 1–2
+  const fallbackPicked = ranked
+    .slice(0, 2)
+    .filter((x, i) => i === 0 || x.score >= Math.max(18, top1.score * 0.6))
+    .sort((a, b) => a.idx - b.idx);
+
+  return {
+    picked: fallbackPicked,
+    allCandidates,
+    wantsAllUpdafas: false,
+    isSinglePinpoint: fallbackPicked.length === 1,
+    requestedExplicitly: false,
+  };
+}
+
 /**
  * Builds a concise, pinpoint spoken + display answer for natural voice/text questions:
- * - If user asked for a specific उपदफा/उपधारा, isolates ONLY that clause.
+ * - If user asked for a specific उपदफा/उपधारा OR question clearly belongs to 1 उपदफा (out of many), isolates ONLY that clause.
  * - If user asked a definition ("अर्थ/परिभाषा/भनेको के हो"), extracts ONLY the matching term's definition sentence.
- * - Otherwise picks the Top 1–2 highest-scoring उपदफा or sentences instead of reading 3,000–6,900 chars.
+ * - Otherwise picks the Top matching clause/sentences instead of reading 3,000–6,900 chars.
  */
 export function buildFocusedQuestionSpokenAndDisplay(params: {
   analyzedQuery: AnalyzedLegalQuery;
@@ -1028,6 +1497,9 @@ export function buildFocusedQuestionSpokenAndDisplay(params: {
   spokenReply: string;
   displayDetail: string;
   selectedLabel: string;
+  matchedUpdafaLabel?: string;
+  matchedUpdafaTitle?: string;
+  conciseSummary?: string;
 } {
   const isConst = isConstitutionDocument({
     pdfName: params.pdfName,
@@ -1066,36 +1538,7 @@ export function buildFocusedQuestionSpokenAndDisplay(params: {
   const subjectFoldedPhrase = foldForMatch(analyzedQuery.subjectPhrase);
   const focusFoldedTokens = analyzedQuery.intentFocusKeywords.map(foldForMatch).filter(Boolean);
 
-  // 1. Explicit sub-section / उपदफा requested (e.g. "दफा ५२ख उपदफा ४")
-  if (analyzedQuery.requestedUpdafaNum && updafaList.length > 0) {
-    const wantNum = convertDevaDigitsToAscii(analyzedQuery.requestedUpdafaNum).toLowerCase();
-    const matchedItems = updafaList.filter(u => {
-      const lbl = convertDevaDigitsToAscii(`${u.label || ''} ${u.title || ''}`).toLowerCase();
-      return (
-        lbl === wantNum ||
-        new RegExp(`(?:^|\\(|\\s)${escapeRegExp(wantNum)}(?:\\)|\\s|$)`).test(lbl)
-      );
-    });
-    if (matchedItems.length > 0) {
-      const picked = matchedItems[0];
-      const lbl = String(picked.label || `${subUnitWord} ${analyzedQuery.requestedUpdafaNum}`)
-        .replace(/[()]/g, '')
-        .trim();
-      const niceLabel = /(?:उपदफा|उपधारा|खण्ड)/i.test(lbl) ? lbl : `${subUnitWord} ${lbl}`;
-      const body = String(picked.summaryNepali || picked.title || mainSum || '').trim();
-      const spokenRaw = `${cleanDocTitle ? `${cleanDocTitle} को ` : ''}${unitCitation}, ${niceLabel} अनुसार, ${body}`;
-      const spokenReply = cleanSpokenNepali(trimCleanlyAtSentenceBoundary(spokenRaw, maxChars + 180), {
-        isConstitution: isConst,
-      });
-      return {
-        spokenReply,
-        displayDetail: `• *${unitCitation}${cleanTitle ? ` — ${cleanTitle}` : ''}* (पृ. ${pageText})\n  - ${niceLabel}: ${body}`,
-        selectedLabel: `${unitCitation} (${niceLabel})`,
-      };
-    }
-  }
-
-  // 2. Definition intent ("अर्थ / परिभाषा / भनेको के हो"): pinpoint ONLY the matching term clause!
+  // 1. Definition intent ("अर्थ / परिभाषा / भनेको के हो"): pinpoint ONLY the matching term clause!
   if (analyzedQuery.intent === 'definition') {
     const combinedRawBlocks = [
       ...updafaList.map(u => String(u.summaryNepali || '')),
@@ -1133,7 +1576,6 @@ export function buildFocusedQuestionSpokenAndDisplay(params: {
           sc += headHits * 55 + Math.min(20, bodyHits * 10);
         }
 
-        // Strongly prefer complete self-contained definition sentences over truncated or pure cross-ref snippets
         const isCompleteDef =
           /(?:सम्झनु\s*पर्दछ|सम्झनुपर्छ|सम्झनु\s*पर्छ|जनाउँछ|बुझ्नुपर्छ|गर्दछ)/.test(cl.fullText) &&
           /[।.?!]['"”’)]*$/.test(cl.fullText.trim());
@@ -1151,7 +1593,6 @@ export function buildFocusedQuestionSpokenAndDisplay(params: {
 
       if (bestClause && bestScore >= 60) {
         let cleanBody = bestClause.fullText.trim();
-        // If clause has a complete sentence followed by a truncated dangling tail without '।', trim cleanly at last '।'
         if (!/[।.?!]['"”’)]*$/.test(cleanBody)) {
           const lastEnd = cleanBody.lastIndexOf('।');
           if (lastEnd >= 40) {
@@ -1165,58 +1606,55 @@ export function buildFocusedQuestionSpokenAndDisplay(params: {
           spokenReply,
           displayDetail: `• *${unitCitation}${cleanTitle ? ` — ${cleanTitle}` : ''}* (पृ. ${pageText})\n  ${cleanBody}`,
           selectedLabel: `${unitCitation} (${bestClause.headTerm})`,
+          conciseSummary: cleanBody,
         };
       }
     }
   }
 
-  // 3. Multi-updafa selection: pick ONLY the Top 1–2 relevant उपदफाs matching subject + intent
-  const substantiveUpdafas = updafaList.filter(u => {
-    const s = String(u.summaryNepali || '').trim();
-    return s.length > 10;
+  // 2. Pinpoint Single-Updafa Selection (explicit उपदफा नंबर OR smart title+body+synonym matching across up to 6+ updafas)
+  const selection = selectPinpointUpdafasForQuestion({
+    queryText: analyzedQuery.rawQuery || analyzedQuery.subjectPhrase || '',
+    analyzedQuery,
+    updafaItems: updafaList,
+    updafaSummary: updafaSum,
+    summaryNepali: mainSum,
+    subUnitWord,
   });
 
-  if (substantiveUpdafas.length >= 2) {
-    const scoredUpdafas = substantiveUpdafas.map((u, idx) => {
-      const hayFold = foldForMatch(
-        `${u.label || ''} ${u.title || ''} ${u.summaryNepali || ''} ${(u.obligations || []).join(' ')}`
-      );
-      let sc = 0;
-      if (subjectFoldedPhrase && hayFold.includes(subjectFoldedPhrase)) sc += 75;
-      for (const tok of subjectFoldedTokens) {
-        if (hayFold.includes(tok)) sc += 32;
-      }
-      for (const fTok of focusFoldedTokens) {
-        if (hayFold.includes(fTok)) sc += 22;
-      }
-      if (idx === 0 && sc === 0) sc += 5;
-      return { item: u, idx, score: sc };
+  if (selection.picked.length > 0 && (selection.allCandidates.length >= 2 || selection.requestedExplicitly)) {
+    // When 1 single updafa matches (isSinglePinpoint or requestedExplicitly): ONLY speak & show that 1 updafa! Zero mainSum preamble!
+    if (selection.picked.length === 1 && (selection.isSinglePinpoint || selection.requestedExplicitly)) {
+      const top = selection.picked[0];
+      const titleSuffix = top.cleanTitle ? ` (${top.cleanTitle})` : '';
+      const trimmedBody = trimCleanlyAtSentenceBoundary(top.bodyText, maxChars - 60);
+      const spokenRaw = `${cleanDocTitle ? `${cleanDocTitle} को ` : ''}${unitCitation}${cleanTitle ? ` (${cleanTitle})` : ''}, ${top.niceLabel}${titleSuffix} अनुसार, ${trimmedBody}`;
+      const spokenReply = cleanSpokenNepali(trimCleanlyAtSentenceBoundary(spokenRaw, maxChars + 140), {
+        isConstitution: isConst,
+      });
+
+      return {
+        spokenReply,
+        displayDetail: `• *${unitCitation}${cleanTitle ? ` — ${cleanTitle}` : ''}* (पृ. ${pageText})\n  - *${top.niceLabel}${top.cleanTitle ? ` (${top.cleanTitle})` : ''}*: ${trimmedBody}`,
+        selectedLabel: `${unitCitation} (${top.niceLabel}${top.cleanTitle ? ` — ${top.cleanTitle}` : ''})`,
+        matchedUpdafaLabel: top.niceLabel,
+        matchedUpdafaTitle: top.cleanTitle,
+        conciseSummary: trimmedBody,
+      };
+    }
+
+    // Multiple updafas genuinely needed (e.g. tied pair or user explicitly asked for all updafas)
+    const formattedUpdafas = selection.picked.map(p => {
+      const titlePart = p.cleanTitle ? ` (${p.cleanTitle})` : '';
+      const bodyPart = selection.wantsAllUpdafas
+        ? trimCleanlyAtSentenceBoundary(p.bodyText, 220)
+        : p.bodyText;
+      return `${p.niceLabel}${titlePart}: ${bodyPart}`;
     });
 
-    scoredUpdafas.sort((a, b) => b.score - a.score || a.idx - b.idx);
-    const topPicked = scoredUpdafas
-      .slice(0, 2)
-      .filter((x, i) => i === 0 || x.score >= Math.max(25, scoredUpdafas[0].score * 0.5))
-      .sort((a, b) => a.idx - b.idx);
-
-    const formattedUpdafas = topPicked.map(({ item }) => {
-      const rawLbl = String(item.label || '').replace(/[()]/g, '').trim();
-      const niceLbl =
-        rawLbl && !/मूल\s*प्रावधान/i.test(rawLbl)
-          ? /(?:उपदफा|उपधारा|खण्ड)/i.test(rawLbl)
-            ? rawLbl
-            : `${subUnitWord} ${rawLbl}`
-          : '';
-      const txt = String(item.summaryNepali || '').trim();
-      return niceLbl ? `${niceLbl}: ${txt}` : txt;
-    });
-
-    const leadLine = mainSum
-      ? trimCleanlyAtSentenceBoundary(mainSum, 190)
-      : '';
-    const joinedBody = [leadLine, ...formattedUpdafas].filter(Boolean).join(' । ');
+    const joinedBody = formattedUpdafas.join(' । ');
     const spokenRaw = `${cleanDocTitle ? `${cleanDocTitle} को ` : ''}${unitCitation}${cleanTitle ? `, ${cleanTitle},` : ''} अनुसार: ${joinedBody}`;
-    const trimmedSpoken = trimCleanlyAtSentenceBoundary(spokenRaw, maxChars);
+    const trimmedSpoken = trimCleanlyAtSentenceBoundary(spokenRaw, selection.wantsAllUpdafas ? maxChars + 360 : maxChars);
 
     return {
       spokenReply: cleanSpokenNepali(trimmedSpoken, { isConstitution: isConst }),
@@ -1224,11 +1662,14 @@ export function buildFocusedQuestionSpokenAndDisplay(params: {
         .map(line => `  - ${line}`)
         .join('\n')}`,
       selectedLabel: unitCitation,
+      matchedUpdafaLabel: selection.picked[0]?.niceLabel,
+      matchedUpdafaTitle: selection.picked[0]?.cleanTitle,
+      conciseSummary: trimCleanlyAtSentenceBoundary(joinedBody, maxChars),
     };
   }
 
-  // 4. Single-updafa or prose summary: rank sentences by subject + intent and cap cleanly
-  const singleUpdafaBody = substantiveUpdafas[0]?.summaryNepali?.trim() || '';
+  // 3. Single-updafa or prose summary: rank sentences by subject + intent and cap cleanly
+  const singleUpdafaBody = selection.picked[0]?.bodyText || updafaList[0]?.summaryNepali?.trim() || '';
   const candidateText = [singleUpdafaBody, mainSum, updafaSum].filter(Boolean).join(' । ');
   const allSentences = candidateText
     .split(/(?<=।)\s+/)
@@ -1242,16 +1683,19 @@ export function buildFocusedQuestionSpokenAndDisplay(params: {
       let sc = 0;
       if (subjectFoldedPhrase && sf.includes(subjectFoldedPhrase)) sc += 65;
       for (const tok of subjectFoldedTokens) {
-        if (sf.includes(tok)) sc += 28;
+        const stem = stemNepaliTokenForUpdafa(tok);
+        if (sf.includes(tok) || (stem.length >= 3 && sf.includes(stem))) sc += 30;
       }
       for (const fTok of focusFoldedTokens) {
         if (sf.includes(fTok)) sc += 20;
       }
-      if (idx === 0) sc += 10; // keep natural lead sentence slightly weighted
+      if (idx === 0) sc += 8;
       return { s, idx, sc };
     });
     scoredSents.sort((a, b) => b.sc - a.sc || a.idx - b.idx);
-    const chosen = scoredSents.slice(0, 3).sort((a, b) => a.idx - b.idx);
+    const chosen = scoredSents
+      .slice(0, scoredSents[0].sc >= (scoredSents[1]?.sc || 0) + 28 ? 1 : 2)
+      .sort((a, b) => a.idx - b.idx);
     selectedBody = chosen.map(c => c.s).join(' ');
   } else {
     selectedBody = candidateText || obligations.slice(0, 2).join('। ');
@@ -1270,6 +1714,8 @@ export function buildFocusedQuestionSpokenAndDisplay(params: {
     }),
     displayDetail: `• *${unitCitation}${cleanTitle ? ` — ${cleanTitle}` : ''}* (पृ. ${pageText})\n  ${trimmedBody}`,
     selectedLabel: unitCitation,
+    conciseSummary: trimmedBody,
   };
 }
+
 

@@ -15,6 +15,7 @@ import {
   isDirtyOrIncompleteDafaRecord,
   isDirtyOrIncompletePdfRecord,
 } from './summarySanitizer.js';
+import { selectPinpointUpdafasForQuestion } from './cleanSpokenNepali.js';
 
 const DEVA_DIGITS = ['०', '१', '२', '३', '४', '५', '६', '७', '८', '९'];
 
@@ -2762,7 +2763,30 @@ export function getMatchedSummaryDisplayText(
   const trimmedQ = rawQuery.trim();
   if (!trimmedQ) return mainSum || fullText;
 
-  const candidates: Array<{ text: string; isMain: boolean; isUpdafa: boolean; hits: number }> = [];
+  // First check if a specific उपदफा (using its title, label, stem & synonym cues) pinpoints the question
+  if (
+    (Array.isArray(dafaRec?.updafaItems) && dafaRec!.updafaItems.length >= 2) ||
+    /\([०-९0-9]+\)/.test(`${dafaRec?.updafaSummary || ''} ${mainSum}`)
+  ) {
+    const pinpoint = selectPinpointUpdafasForQuestion({
+      queryText: trimmedQ,
+      updafaItems: dafaRec?.updafaItems,
+      updafaSummary: dafaRec?.updafaSummary,
+      summaryNepali: mainSum,
+      subUnitWord: 'उपदफा',
+    });
+    if (pinpoint.picked.length > 0 && (pinpoint.isSinglePinpoint || pinpoint.picked[0].score >= 28)) {
+      const top = pinpoint.picked[0];
+      const prefix = `${top.niceLabel}${top.cleanTitle ? ` (${top.cleanTitle})` : ''}: `;
+      const combined = `${prefix}${top.bodyText}`.trim();
+      if (combined.length <= Math.round(maxSnippetLen * 1.45)) {
+        return combined;
+      }
+      return `${prefix}${extractMatchedSummarySnippet(top.bodyText, trimmedQ, Math.max(120, maxSnippetLen - prefix.length))}`;
+    }
+  }
+
+  const candidates: Array<{ text: string; isMain: boolean; isUpdafa: boolean; hits: number; titleHits: number }> = [];
 
   if (mainSum) {
     candidates.push({
@@ -2770,6 +2794,7 @@ export function getMatchedSummaryDisplayText(
       isMain: true,
       isUpdafa: false,
       hits: countQueryTokenHitsInText(mainSum, trimmedQ),
+      titleHits: 0,
     });
   }
 
@@ -2781,20 +2806,24 @@ export function getMatchedSummaryDisplayText(
       const body = (item.summaryNepali || '').trim();
       const obls = Array.isArray(item.obligations) ? item.obligations.filter(Boolean).join(' · ') : '';
       const rawUp = [
-        lbl ? `उपदफा (${lbl.replace(/^\(|\)$/g, '')}):` : 'उपदफा:',
-        ttl,
+        lbl ? `उपदफा (${lbl.replace(/^\(|\)$/g, '')})` : 'उपदफा',
+        ttl ? `(${ttl}):` : ':',
         body,
         obls,
       ]
         .filter(Boolean)
         .join(' ')
+        .replace(/\s+:/g, ':')
         .trim();
       if (!rawUp) continue;
+      const tHits = ttl ? countQueryTokenHitsInText(ttl, trimmedQ) : 0;
+      const bHits = countQueryTokenHitsInText(rawUp, trimmedQ);
       candidates.push({
         text: rawUp,
         isMain: false,
         isUpdafa: true,
-        hits: countQueryTokenHitsInText(rawUp, trimmedQ),
+        hits: bHits + tHits * 2,
+        titleHits: tHits,
       });
     }
   }
@@ -2806,6 +2835,7 @@ export function getMatchedSummaryDisplayText(
       isMain: false,
       isUpdafa: true,
       hits: countQueryTokenHitsInText(updafaSum, trimmedQ),
+      titleHits: 0,
     });
   }
 
@@ -2818,19 +2848,21 @@ export function getMatchedSummaryDisplayText(
       isMain: false,
       isUpdafa: false,
       hits: countQueryTokenHitsInText(obligations, trimmedQ),
+      titleHits: 0,
     });
   }
 
   candidates.sort((a, b) => {
     if (b.hits !== a.hits) return b.hits - a.hits;
-    if (a.isMain !== b.isMain) return a.isMain ? -1 : 1;
+    if (b.titleHits !== a.titleHits) return b.titleHits - a.titleHits;
     if (a.isUpdafa !== b.isUpdafa) return a.isUpdafa ? -1 : 1;
+    if (a.isMain !== b.isMain) return a.isMain ? -1 : 1;
     return 0;
   });
 
   const best = candidates[0];
   if (best && best.hits > 0) {
-    if (best.isMain && best.text.length <= Math.round(maxSnippetLen * 1.45)) {
+    if (best.text.length <= Math.round(maxSnippetLen * 1.45)) {
       return best.text;
     }
     return extractMatchedSummarySnippet(best.text, trimmedQ, maxSnippetLen);

@@ -27,6 +27,26 @@ function notifyAuthChange(): void {
   }
 }
 
+export function isExplicitGoogleClientIdConfigured(): boolean {
+  const fromEnv =
+    typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_GOOGLE_CLIENT_ID
+      ? String((import.meta as any).env.VITE_GOOGLE_CLIENT_ID).trim()
+      : '';
+  return Boolean(fromEnv);
+}
+
+export function isAllowedDefaultGisOrigin(): boolean {
+  if (typeof window === 'undefined') return false;
+  const host = String(window.location.hostname || '').toLowerCase();
+  return (
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '[::1]' ||
+    host.endsWith('.run.app') ||
+    host.endsWith('.aistudio.google.com')
+  );
+}
+
 export function getConfiguredGoogleClientId(): string {
   const fromEnv =
     typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_GOOGLE_CLIENT_ID

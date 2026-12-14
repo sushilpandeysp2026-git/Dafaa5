@@ -12,6 +12,8 @@ function encodeStaticSegments(relPath: string): string {
   return '/' + withPdfs.split('/').filter(Boolean).map(encodeURIComponent).join('/');
 }
 
+let cachedMasterSangaloDocPromise: Promise<PDFDocument | null> | null = null;
+
 async function loadMasterSangaloBuffer(req: any): Promise<Buffer | null> {
   // 1. Check local filesystem first (when bundled or running locally)
   for (const cand of MASTER_SANGALO_CANDIDATE_PATHS) {
@@ -57,6 +59,27 @@ async function loadMasterSangaloBuffer(req: any): Promise<Buffer | null> {
   return null;
 }
 
+async function getCachedMasterSangaloDoc(req: any): Promise<PDFDocument | null> {
+  if (!cachedMasterSangaloDocPromise) {
+    cachedMasterSangaloDocPromise = (async () => {
+      const masterBuf = await loadMasterSangaloBuffer(req);
+      if (!masterBuf) return null;
+      return PDFDocument.load(masterBuf, {
+        ignoreEncryption: true,
+        updateMetadata: false,
+      });
+    })().catch(() => {
+      cachedMasterSangaloDocPromise = null;
+      return null;
+    });
+  }
+  const doc = await cachedMasterSangaloDocPromise;
+  if (!doc) {
+    cachedMasterSangaloDocPromise = null;
+  }
+  return doc;
+}
+
 export default async function handler(req: any, res: any) {
   const rawPath = String(req.query?.path || '').trim();
   if (!rawPath) {
@@ -71,14 +94,10 @@ export default async function handler(req: any, res: any) {
   const sangaloSpec = findSangaloByPdfPathOrName(clean);
   if (sangaloSpec) {
     try {
-      const masterBuf = await loadMasterSangaloBuffer(req);
-      if (!masterBuf) {
+      const srcDoc = await getCachedMasterSangaloDoc(req);
+      if (!srcDoc) {
         return res.status(404).send('Master Sangalo PDF not found');
       }
-      const srcDoc = await PDFDocument.load(masterBuf, {
-        ignoreEncryption: true,
-        updateMetadata: false,
-      });
       const total = srcDoc.getPageCount();
       const indices: number[] = [];
       for (

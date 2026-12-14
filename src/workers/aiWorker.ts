@@ -365,7 +365,7 @@ async function handleSemanticSearch(requestId: string, query: string, topK = 6) 
     const dim = embeddingDim;
     const mat = packedVectors;
 
-    const limit = Math.max(1, Math.min(20, topK));
+    const limit = Math.max(1, Math.min(100, topK));
     const topMatches: Array<{ idx: number; score: number }> = [];
 
     for (let i = 0; i < count; i++) {
