@@ -281,22 +281,42 @@ function countDevaBaseChars(s: string): number {
   return count;
 }
 
+const STEM_WORD_CACHE = new Map<string, string>();
+const FOLDED_STEM_CACHE = new Map<string, string>();
+const MAX_STEM_CACHE_SIZE = 20000;
+
 /**
  * Nepali Morphological Stemmer:
  * Strips common Nepali noun/postposition inflections and verb/participle endings
  * (e.g. "सुकुम्बासीलाई" -> "सुकुम्बासी", "खाएमा" -> "खा", "गर्नेलाई" -> "गर्न").
  */
 export function stemNepaliWord(word: string): string {
-  const cleaned = (word || '')
+  const rawIn = word || '';
+  if (!rawIn) return '';
+  const memoHit = STEM_WORD_CACHE.get(rawIn);
+  if (memoHit !== undefined) return memoHit;
+
+  const cleaned = rawIn
     .normalize('NFC')
     .replace(/^[()[\]{}"'“”‘’.,।:;!?]+|[()[\]{}"'“”‘’.,।:;!?]+$/g, '')
     .trim();
 
-  if (!cleaned || cleaned.length <= 2) return cleaned;
-  if (/^[a-z0-9०-९]+$/i.test(cleaned)) {
-    return cleaned.toLowerCase();
+  if (!cleaned || cleaned.length <= 2) {
+    if (STEM_WORD_CACHE.size > MAX_STEM_CACHE_SIZE) STEM_WORD_CACHE.clear();
+    STEM_WORD_CACHE.set(rawIn, cleaned);
+    return cleaned;
   }
-  if (PROTECTED_STEM_WORDS.has(cleaned)) return cleaned;
+  if (/^[a-z0-9०-९]+$/i.test(cleaned)) {
+    const low = cleaned.toLowerCase();
+    if (STEM_WORD_CACHE.size > MAX_STEM_CACHE_SIZE) STEM_WORD_CACHE.clear();
+    STEM_WORD_CACHE.set(rawIn, low);
+    return low;
+  }
+  if (PROTECTED_STEM_WORDS.has(cleaned)) {
+    if (STEM_WORD_CACHE.size > MAX_STEM_CACHE_SIZE) STEM_WORD_CACHE.clear();
+    STEM_WORD_CACHE.set(rawIn, cleaned);
+    return cleaned;
+  }
 
   let cur = cleaned;
 
@@ -368,6 +388,8 @@ export function stemNepaliWord(word: string): string {
     cur = stripSuffixList(cur, SHORT_NOUN_POSTPOSITION_SUFFIXES);
   }
 
+  if (STEM_WORD_CACHE.size > MAX_STEM_CACHE_SIZE) STEM_WORD_CACHE.clear();
+  STEM_WORD_CACHE.set(rawIn, cur);
   return cur;
 }
 
@@ -428,21 +450,39 @@ const COMPOUND_LEGAL_BIGRAMS: Array<[RegExp, string]> = [
  */
 export function tokenizeAndStemNepaliText(
   rawText: string,
-  options?: { keepStopwords?: boolean; keepNumbers?: boolean }
+  options?: { keepStopwords?: boolean; keepNumbers?: boolean; isDocumentIndex?: boolean }
 ): string[] {
   if (!rawText) return [];
   let expandedCompounds = rawText;
-  for (const [rx, repl] of COMPOUND_LEGAL_BIGRAMS) {
-    expandedCompounds = expandedCompounds.replace(rx, repl);
+  if (
+    rawText.includes('कित्ता') ||
+    rawText.includes('नाप') ||
+    rawText.includes('माल') ||
+    rawText.includes('हद') ||
+    rawText.includes('जग्गा') ||
+    rawText.includes('भू') ||
+    rawText.includes('दाखिल') ||
+    rawText.includes('अंश') ||
+    rawText.includes('भूमि')
+  ) {
+    for (const [rx, repl] of COMPOUND_LEGAL_BIGRAMS) {
+      expandedCompounds = expandedCompounds.replace(rx, repl);
+    }
   }
-  const translit = transliterateRomanQuestionTokens(expandedCompounds);
-  const withDevaDigits = normalizeNepaliNumbersAndDigits(translit);
+  const hasAsciiLetters = /[a-zA-Z]/.test(expandedCompounds);
+  const translit = hasAsciiLetters
+    ? transliterateRomanQuestionTokens(expandedCompounds)
+    : expandedCompounds;
+  const withDevaDigits = options?.isDocumentIndex
+    ? toDevanagariDigits(translit)
+    : normalizeNepaliNumbersAndDigits(translit);
   const normAscii = normalizeSearchText(toAsciiDigits(withDevaDigits));
   if (!normAscii) return [];
 
   const tokens: string[] = [];
-  for (const rawTok of normAscii.split(' ')) {
-    const t = rawTok.trim();
+  const rawParts = normAscii.split(' ');
+  for (let i = 0; i < rawParts.length; i++) {
+    const t = rawParts[i].trim();
     if (!t) continue;
     if (/^\d+$/.test(t)) {
       if (options?.keepNumbers !== false) {
@@ -451,13 +491,20 @@ export function tokenizeAndStemNepaliText(
       continue;
     }
     if (!options?.keepStopwords && STOP_STEM_WORDS.has(t)) continue;
-    const stemmed = stemNepaliWord(t);
-    if (!stemmed || stemmed.length < 2) continue;
-    if (!options?.keepStopwords && STOP_STEM_WORDS.has(stemmed)) continue;
-    const folded = foldNepaliPhonetic(stemmed);
-    if (folded && folded.length >= 2) {
-      tokens.push(folded);
+    let folded = FOLDED_STEM_CACHE.get(t);
+    if (folded === undefined) {
+      const stemmed = stemNepaliWord(t);
+      if (!stemmed || stemmed.length < 2) {
+        folded = '';
+      } else {
+        folded = foldNepaliPhonetic(stemmed);
+      }
+      if (FOLDED_STEM_CACHE.size > MAX_STEM_CACHE_SIZE) FOLDED_STEM_CACHE.clear();
+      FOLDED_STEM_CACHE.set(t, folded);
     }
+    if (!folded || folded.length < 2) continue;
+    if (!options?.keepStopwords && STOP_STEM_WORDS.has(folded)) continue;
+    tokens.push(folded);
   }
   return tokens;
 }
@@ -591,8 +638,21 @@ export interface NepaliBm25ScoredHit {
 
 const bm25IndexCache = new WeakMap<
   LegalRow[],
-  { dafaSize: number; pdfSize: number; index: NepaliBm25Index }
+  { sig: string; dafaSize: number; pdfSize: number; index: NepaliBm25Index }
 >();
+const bm25SignatureLru = new Map<string, NepaliBm25Index>();
+const MAX_BM25_LRU = 12;
+
+function getBm25RowsSignature(rows: LegalRow[], dafaSize: number, pdfSize: number): string {
+  const n = rows.length;
+  if (n === 0) return `0|${dafaSize}|${pdfSize}`;
+  const first = rows[0];
+  const mid = rows[n >> 1];
+  const last = rows[n - 1];
+  const rowTag = (r: LegalRow) =>
+    `${r.pdf_path || ''}:${r.section_id || r.anusuchi_id || ''}:${r.title_page || ''}`;
+  return `${n}|${dafaSize}|${pdfSize}|${rowTag(first)}|${rowTag(mid)}|${rowTag(last)}`;
+}
 
 function buildTermFrequency(tokens: string[]): Map<string, number> {
   const tf = new Map<string, number>();
@@ -674,8 +734,14 @@ export function buildNepaliBm25Index(
       .filter(Boolean)
       .join('\n');
 
-    const titleTokens = tokenizeAndStemNepaliText(titleRaw, { keepNumbers: true });
-    const bodyTokens = tokenizeAndStemNepaliText(bodyRaw, { keepNumbers: true });
+    const titleTokens = tokenizeAndStemNepaliText(titleRaw, {
+      keepNumbers: true,
+      isDocumentIndex: true,
+    });
+    const bodyTokens = tokenizeAndStemNepaliText(bodyRaw, {
+      keepNumbers: true,
+      isDocumentIndex: true,
+    });
 
     const titleTf = buildTermFrequency(titleTokens);
     const bodyTf = buildTermFrequency(bodyTokens);
@@ -744,12 +810,25 @@ export function getCachedNepaliBm25Index(
 ): NepaliBm25Index {
   const dafaSize = cachedDafaMap?.size ?? 0;
   const pdfSize = cachedPdfSummaries?.length ?? 0;
+  const sig = getBm25RowsSignature(rows, dafaSize, pdfSize);
   const cached = bm25IndexCache.get(rows);
-  if (cached && cached.dafaSize === dafaSize && cached.pdfSize === pdfSize) {
+  if (cached && cached.sig === sig && cached.dafaSize === dafaSize && cached.pdfSize === pdfSize) {
     return cached.index;
   }
+  const lruHit = bm25SignatureLru.get(sig);
+  if (lruHit) {
+    bm25SignatureLru.delete(sig);
+    bm25SignatureLru.set(sig, lruHit);
+    bm25IndexCache.set(rows, { sig, dafaSize, pdfSize, index: lruHit });
+    return lruHit;
+  }
   const index = buildNepaliBm25Index(rows, cachedDafaMap, cachedPdfSummaries);
-  bm25IndexCache.set(rows, { dafaSize, pdfSize, index });
+  bm25IndexCache.set(rows, { sig, dafaSize, pdfSize, index });
+  bm25SignatureLru.set(sig, index);
+  if (bm25SignatureLru.size > MAX_BM25_LRU) {
+    const oldest = bm25SignatureLru.keys().next().value;
+    if (oldest) bm25SignatureLru.delete(oldest);
+  }
   return index;
 }
 

@@ -50,6 +50,7 @@ import {
   stopLocalNepaliSpeech,
   type LocalPortalAiSearchResult,
 } from '../utils/portalSmartSearch';
+import { SearchFeedbackControls } from './SearchFeedbackControls';
 
 interface DocumentCardQuickSearchProps {
   isAdminOrOwner?: boolean;
@@ -152,16 +153,18 @@ export const DocumentCardQuickSearch: React.FC<DocumentCardQuickSearchProps> = (
     [pdfPath, pdfName, folderName, docRows]
   );
 
-  const rowDafaMap = useMemo(() => {
-    const m = new Map<LegalRow, StoredDafaSummaryRecord>();
-    if (!cachedDafaMap) return m;
-    const canonicalIdx = getCachedCanonicalDafaLookupIndex(cachedDafaMap);
-    for (const r of docRows) {
-      const rec = findBestDafaRecordForRow(r, cachedDafaMap, canonicalIdx);
-      if (rec) m.set(r, rec);
-    }
-    return m;
-  }, [docRows, cachedDafaMap]);
+  const canonicalDafaIdx = useMemo(
+    () => (cachedDafaMap ? getCachedCanonicalDafaLookupIndex(cachedDafaMap) : undefined),
+    [cachedDafaMap]
+  );
+
+  const rowDafaMap = useMemo(
+    () => ({
+      get: (r: LegalRow): StoredDafaSummaryRecord | undefined =>
+        cachedDafaMap ? findBestDafaRecordForRow(r, cachedDafaMap, canonicalDafaIdx) : undefined,
+    }),
+    [cachedDafaMap, canonicalDafaIdx]
+  );
 
   // Searches strictly inside THIS PDF's rows + PDF सारांश ONLY (runs on Enter / खोज्नुहोस् / Clear)
   const { matches, matchMetaByRow, pdfSummaryHit } = useMemo(() => {
@@ -580,6 +583,33 @@ export const DocumentCardQuickSearch: React.FC<DocumentCardQuickSearchProps> = (
                 </div>
               </div>
             ))}
+
+            <SearchFeedbackControls
+              compact
+              source="card"
+              query={submittedQuery}
+              scopeBadge={localAiResult.scope.scopeDecision.scopeBadge || pdfName}
+              scopeTier={1}
+              elapsedMs={localAiResult.elapsedMs}
+              spokenReply={localAiResult.spokenReply}
+              presetPdfPath={pdfPath}
+              presetPdfName={pdfName}
+              documents={singleDocList}
+              items={localAiResult.items.map(it => ({
+                pdfPath: it.pdfPath,
+                pdfName: it.pdfName,
+                cleanPdfTitle: it.cleanPdfTitle,
+                sectionCitation: it.sectionCitation,
+                sectionTitle: it.sectionTitle,
+                matchedUpdafaLabel: it.matchedUpdafaLabel,
+                conciseSummary: it.conciseSummary,
+                score: it.score,
+                hasDafaRec: Boolean(it.dafaRec),
+              }))}
+              onRetryQuery={() => {
+                void runLocalDocAiEngine(submittedQuery);
+              }}
+            />
           </div>
         )}
 
@@ -757,8 +787,24 @@ export const DocumentCardQuickSearch: React.FC<DocumentCardQuickSearchProps> = (
           )}
 
           {effectiveMatches.length === 0 && !pdfSummaryHit ? (
-            <div className="text-[10px] text-slate-500 py-1.5 px-1 text-center">
-              यस PDF भित्र मिल्दो दफा/शीर्षक/सारांश भेटिएन।
+            <div className="text-[10px] text-slate-500 py-1.5 px-1 space-y-1.5">
+              <div className="text-center">यस PDF भित्र मिल्दो दफा/शीर्षक/सारांश भेटिएन।</div>
+              {!localAiLoading && (!localAiResult || localAiResult.items.length === 0) && (
+                <SearchFeedbackControls
+                  compact
+                  source="card"
+                  query={submittedQuery}
+                  scopeBadge={pdfName}
+                  scopeTier={1}
+                  presetPdfPath={pdfPath}
+                  presetPdfName={pdfName}
+                  documents={singleDocList}
+                  items={[]}
+                  onRetryQuery={() => {
+                    void runLocalDocAiEngine(submittedQuery);
+                  }}
+                />
+              )}
             </div>
           ) : effectiveMatches.length > 0 ? (
             <div className="space-y-1 max-h-48 overflow-y-auto pr-0.5">

@@ -775,7 +775,7 @@ function hydrateAllShardsSilentlyInIdle(
 
   idleHydrationActive = true;
   const collected: StoredDafaSummaryRecord[] = [...initialDafas];
-  const BATCH_SIZE = 8;
+  const BATCH_SIZE = 12;
   let cursor = 0;
 
   const processNextBatch = () => {
@@ -784,6 +784,15 @@ function hydrateAllShardsSilentlyInIdle(
       const mergedFinal = smartMergeDafaRecords([], collected);
       const snapshotIso = manifest.updatedAt || computeMaxUpdatedIso(pdfSummaries, mergedFinal, pdfMetadata);
       const signature = `manifest:${manifest.contentHash}|d:${mergedFinal.length}|p:${pdfSummaries.length}`;
+      try {
+        window.dispatchEvent(
+          new CustomEvent('nepal_legal_shards_hydrated_v1', {
+            detail: { pdfSummaries, dafaSummaries: mergedFinal, pdfMetadata },
+          })
+        );
+      } catch {
+        // ignore dispatch error
+      }
       void persistBundleToIdb({
         pdfSummaries,
         dafaSummaries: mergedFinal,
@@ -792,17 +801,7 @@ function hydrateAllShardsSilentlyInIdle(
         lastDeltaCheckAt: 0,
         snapshotSignature: signature,
         lastStaticCheckAt: Date.now(),
-      }).then(() => {
-        try {
-          window.dispatchEvent(
-            new CustomEvent('nepal_legal_shards_hydrated_v1', {
-              detail: { pdfSummaries, dafaSummaries: mergedFinal, pdfMetadata },
-            })
-          );
-        } catch {
-          // ignore dispatch error
-        }
-      });
+      }).catch(() => null);
       return;
     }
 
@@ -813,14 +812,14 @@ function hydrateAllShardsSilentlyInIdle(
         for (const items of results) {
           if (items.length > 0) collected.push(...items);
         }
-        scheduleIdleTask(processNextBatch, 220);
+        scheduleIdleTask(processNextBatch, 45);
       })
       .catch(() => {
-        scheduleIdleTask(processNextBatch, 400);
+        scheduleIdleTask(processNextBatch, 200);
       });
   };
 
-  scheduleIdleTask(processNextBatch, 120);
+  scheduleIdleTask(processNextBatch, 60);
 }
 
 async function probeStaticSnapshotSignature(): Promise<string | null> {

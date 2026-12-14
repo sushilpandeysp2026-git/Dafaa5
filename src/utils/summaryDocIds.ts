@@ -168,6 +168,12 @@ export function getCachedCanonicalDafaLookupIndex<T extends {
   return built;
 }
 
+const canonicalRowRecordCache = new WeakMap<
+  CanonicalDafaLookupIndex<any>,
+  WeakMap<object, unknown>
+>();
+const MISSING_RECORD_SENTINEL = Symbol('missing_dafa_record');
+
 export function findBestDafaRecordForRow<T extends {
   docId: string;
   pdfName?: string;
@@ -188,12 +194,31 @@ export function findBestDafaRecordForRow<T extends {
   canonicalIndex?: CanonicalDafaLookupIndex<T>
 ): T | undefined {
   if (!cachedDafaMap || cachedDafaMap.size === 0) return undefined;
+
+  let rowMap: WeakMap<object, unknown> | undefined;
+  if (canonicalIndex && row && typeof row === 'object') {
+    rowMap = canonicalRowRecordCache.get(canonicalIndex);
+    if (!rowMap) {
+      rowMap = new WeakMap<object, unknown>();
+      canonicalRowRecordCache.set(canonicalIndex, rowMap);
+    } else if (rowMap.has(row)) {
+      const hit = rowMap.get(row);
+      return hit === MISSING_RECORD_SENTINEL ? undefined : (hit as T);
+    }
+  }
+
   const direct = cachedDafaMap.get(buildDafaSummaryDocId(row));
-  if (direct && hasRecordUpdafaQuick(direct)) return direct;
+  if (direct && hasRecordUpdafaQuick(direct)) {
+    rowMap?.set(row, direct);
+    return direct;
+  }
 
   if (!canonicalIndex) return direct;
   const pdfKey = canonicalPdfSlugForLookup(row.pdf_name || row.pdf_path);
-  if (!pdfKey) return direct;
+  if (!pdfKey) {
+    rowMap?.set(row, direct ?? MISSING_RECORD_SENTINEL);
+    return direct;
+  }
 
   const secStr = (row.section_id || '').trim();
   const anuStr = (row.anusuchi_id || '').trim();
@@ -217,14 +242,20 @@ export function findBestDafaRecordForRow<T extends {
           ? normMatch
           : exactMatch || secMatch || normMatch;
 
-  if (!direct) return fallback;
-  if (fallback && !hasRecordUpdafaQuick(direct) && hasRecordUpdafaQuick(fallback)) {
-    return {
+  let resolved: T | undefined;
+  if (!direct) {
+    resolved = fallback;
+  } else if (fallback && !hasRecordUpdafaQuick(direct) && hasRecordUpdafaQuick(fallback)) {
+    resolved = {
       ...direct,
       updafaSummary: fallback.updafaSummary,
       updafaItems: fallback.updafaItems,
     };
+  } else {
+    resolved = direct;
   }
-  return direct;
+
+  rowMap?.set(row, resolved ?? MISSING_RECORD_SENTINEL);
+  return resolved;
 }
 

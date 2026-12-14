@@ -272,17 +272,18 @@ export const UnifiedFolderView: React.FC<UnifiedFolderViewProps> = ({
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [pageSize, setPageSize] = useState<number>(100);
 
-  // Precompute row -> cachedDafaRecord map once per folderRows/cachedDafaMap update
-  const rowDafaMap = useMemo(() => {
-    const m = new Map<LegalRow, StoredDafaSummaryRecord>();
-    if (!cachedDafaMap) return m;
-    const canonicalIdx = getCachedCanonicalDafaLookupIndex(cachedDafaMap);
-    for (const r of folderRows) {
-      const rec = findBestDafaRecordForRow(r, cachedDafaMap, canonicalIdx);
-      if (rec) m.set(r, rec);
-    }
-    return m;
-  }, [folderRows, cachedDafaMap]);
+  const canonicalDafaIdx = useMemo(
+    () => (cachedDafaMap ? getCachedCanonicalDafaLookupIndex(cachedDafaMap) : undefined),
+    [cachedDafaMap]
+  );
+
+  const rowDafaMap = useMemo(
+    () => ({
+      get: (r: LegalRow): StoredDafaSummaryRecord | undefined =>
+        cachedDafaMap ? findBestDafaRecordForRow(r, cachedDafaMap, canonicalDafaIdx) : undefined,
+    }),
+    [cachedDafaMap, canonicalDafaIdx]
+  );
 
   // Precompute doc.filename -> { rows, sections, schedules } map for instant card & dropdown renders
   const docStatsMap = useMemo(() => {

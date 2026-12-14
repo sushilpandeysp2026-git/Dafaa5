@@ -9,6 +9,7 @@ import {
   transliterateDevaWordPair,
 } from './legalSearch';
 import { cleanPdfTitleForSpeech } from './cleanSpokenNepali';
+import { transliterateRomanQuestionTokens } from './legalQueryIntent';
 import { rowBelongsToFolder } from './urlUtils';
 
 export interface FolderPdfRegistryEntry {
@@ -252,8 +253,8 @@ const FOLDER_SCOPE_SPECS: FolderCategoryPattern[] = [
     shortLabel: 'संविधान/मुलुकी',
     fullLabel: '१. नेपालको संबिधान र मुलुकी ऐन',
     explicitFolderRx: /(?:फोल्डर\s*(?:1|१|एक|पहिलो)|folder\s*1\b|संविधान\s*फोल्डर|मुलुकी\s*फोल्डर)/iu,
-    categoryWordRx: /(?:^|[\s,।+/])(?:संविधान|संबिधान|मुलुकी\s*(?:ऐन|संहिता)|constitution|samvidhan|sambidhan)(?=$|[\s,।;:?!]|मा|को|का|की|भित्र|अन्तर्गत|र\b|तथा)/iu,
-    stripRx: /(?:फोल्डर\s*(?:1|१|एक|पहिलो)|folder\s*1\b)/giu,
+    categoryWordRx: /(?:^|[\s,।+/])(?:संविधान|संबिधान|मुलुकी\s*(?:ऐन|संहिता)|constitution|samvidhan|sambidhan|sabidhan)(?=$|[\s,।;:?!]|मा|को|का|की|भित्र|अन्तर्गत|र\b|तथा)/iu,
+    stripRx: /(?:फोल्डर\s*(?:1|१|एक|पहिलो)|folder\s*1\b|संविधान\s*फोल्डर|मुलुकी\s*फोल्डर)/giu,
   },
   {
     folderNum: 2,
@@ -368,7 +369,8 @@ export function detectSearchScope4Tier(params: {
   lockedFolderFromAlias?: { folderId: string; labelNe: string } | null;
 }): SearchScopeDecision {
   const raw = (params.transcript || '').trim();
-  const normalizedWithDigits = toAsciiDigits(nepaliWordsToDigits(raw.normalize('NFC')));
+  const transliterated = (transliterateRomanQuestionTokens(raw) || raw).replace(/\s+/g, ' ').trim();
+  const normalizedWithDigits = toAsciiDigits(nepaliWordsToDigits(transliterated.normalize('NFC')));
   const totalPdfs = Math.max(1, params.totalPdfCount || 84);
 
   // Tier 1: One or multiple explicit named PDFs already matched cleanly
@@ -387,7 +389,7 @@ export function detectSearchScope4Tier(params: {
       scopeBadge: cleanLabels.length > 1 ? cleanLabels.join(' + ') : cleanLabels[0] || '',
       folderIds: [],
       folderLabels: cleanLabels,
-      cleanedQuery: raw,
+      cleanedQuery: transliterated,
       lockedTargetPdfNames: cleanLabels,
     };
   }
@@ -419,16 +421,26 @@ export function detectSearchScope4Tier(params: {
     for (const s of specs) {
       out = out.replace(s.stripRx, ' ');
     }
-    // Strip leading or trailing scope connector phrases like "संविधान, ऐन र नियममा", "ऐन भित्र हेर्नुस्", "नियमावलीमा"
+    // Keep "संविधान" intact when ONLY Folder 1 matched so Tier-1 PDF lock can still lock onto नेपालको संबिधान!
+    const shouldStripConstitution = specs.length >= 2 || specs.some(s => s.folderNum !== 1);
+    const categoryAlt = shouldStripConstitution
+      ? '(?:संविधान|संबिधान|ऐन(?:हरू|हरु)?|नियम(?:हरू|हरु)?|नियमावली(?:हरू|हरु)?|अध्यादेश(?:हरू|हरु)?|निर्देशिका(?:हरू|हरु)?|मुलुकी\\s*ऐन|अख्तियार|भूमि\\s*आयोग|संगालो|सङ्गालो)'
+      : '(?:ऐन(?:हरू|हरु)?|नियम(?:हरू|हरु)?|नियमावली(?:हरू|हरु)?|अध्यादेश(?:हरू|हरु)?|निर्देशिका(?:हरू|हरु)?|मुलुकी\\s*ऐन|अख्तियार|भूमि\\s*आयोग|संगालो|सङ्गालो)';
+    const leadRx = new RegExp(
+      `^\\s*(?:${categoryAlt}(?:\\s*(?:,|र|अनि|तथा|वा|\\/|\\+)\\s*|\\s+))*${categoryAlt}(?:\\s*(?:मा|भित्र|अन्तर्गत|को|का|की))+(?:\\s*(?:हेर्नुस्|हेर्नुहोस्|हेर|खोज्नुहोस्|खोज|भन्नुहोस्|बताउनुहोस्|देखाउनुहोस्))*\\s*`,
+      'iu'
+    );
+    const trailAlt = shouldStripConstitution
+      ? '(?:संविधान|संबिधान|ऐन(?:हरू|हरु)?|नियम(?:हरू|हरु)?|नियमावली(?:हरू|हरु)?|अध्यादेश(?:हरू|हरु)?|निर्देशिका(?:हरू|हरु)?)'
+      : '(?:ऐन(?:हरू|हरु)?|नियम(?:हरू|हरु)?|नियमावली(?:हरू|हरु)?|अध्यादेश(?:हरू|हरु)?|निर्देशिका(?:हरू|हरु)?)';
+    const trailRx = new RegExp(
+      `\\s*${trailAlt}\\s*(?:र|अनि|तथा|\\/|\\+)?\\s*(?:नियम(?:हरू|हरु)?|नियमावली(?:हरू|हरु)?|ऐन(?:हरू|हरु)?)?\\s*(?:मा|भित्र|अन्तर्गत)(?:\\s*(?:हेर्नुस्|हेर्नुहोस्|हेर|खोज्नुहोस्|खोज|भन्नुहोस्|बताउनुहोस्|देखाउनुहोस्))*\\s*$`,
+      'iu'
+    );
+
     out = out
-      .replace(
-        /^\s*(?:(?:संविधान|संबिधान|ऐन(?:हरू|हरु)?|नियम(?:हरू|हरु)?|नियमावली(?:हरू|हरु)?|अध्यादेश(?:हरू|हरु)?|निर्देशिका(?:हरू|हरु)?|मुलुकी\s*ऐन|अख्तियार|भूमि\s*आयोग|संगालो|सङ्गालो)(?:\s*(?:,|र|अनि|तथा|वा|\/|\+)\s*|\s+))*(?:संविधान|संबिधान|ऐन(?:हरू|हरु)?|नियम(?:हरू|हरु)?|नियमावली(?:हरू|हरु)?|अध्यादेश(?:हरू|हरु)?|निर्देशिका(?:हरू|हरु)?|अख्तियार|भूमि\s*आयोग|संगालो|सङ्गालो)(?:\s*(?:मा|भित्र|अन्तर्गत|को|का|की))+(?:\s*(?:हेर्नुस्|हेर्नुहोस्|हेर|खोज्नुहोस्|खोज|भन्नुहोस्|बताउनुहोस्|देखाउनुहोस्))*\s*/iu,
-        ' '
-      )
-      .replace(
-        /\s*(?:संविधान|संबिधान|ऐन(?:हरू|हरु)?|नियम(?:हरू|हरु)?|नियमावली(?:हरू|हरु)?|अध्यादेश(?:हरू|हरु)?|निर्देशिका(?:हरू|हरु)?)\s*(?:र|अनि|तथा|\/|\+)?\s*(?:नियम(?:हरू|हरु)?|नियमावली(?:हरू|हरु)?|ऐन(?:हरू|हरु)?)?\s*(?:मा|भित्र|अन्तर्गत)(?:\s*(?:हेर्नुस्|हेर्नुहोस्|हेर|खोज्नुहोस्|खोज|भन्नुहोस्|बताउनुहोस्|देखाउनुहोस्))*\s*$/iu,
-        ' '
-      )
+      .replace(leadRx, ' ')
+      .replace(trailRx, ' ')
       .replace(/^\s*(?:हेर्नुस्|हेर्नुहोस्|हेर|खोज्नुहोस्|खोज)\s+/iu, ' ')
       .replace(/\s+/g, ' ')
       .trim();
@@ -438,7 +450,7 @@ export function detectSearchScope4Tier(params: {
   if (matchedSpecs.length >= 2) {
     // Tier 3: Multi-folder union lock (e.g. "ऐन र नियम" -> Folder 2 + Folder 4)
     const unique = Array.from(new Map(matchedSpecs.map(s => [s.folderId, s])).values());
-    const cleaned = stripScopeCategoriesFromQuery(raw, unique);
+    const cleaned = stripScopeCategoriesFromQuery(transliterated, unique);
     return {
       tier: 3,
       scopeBadge: unique.map(u => u.shortLabel).join(' + '),
@@ -452,7 +464,7 @@ export function detectSearchScope4Tier(params: {
     const single = matchedSpecs[0];
     const folderId = single ? single.folderId : params.lockedFolderFromAlias!.folderId;
     const badge = single ? single.fullLabel : params.lockedFolderFromAlias!.labelNe;
-    const cleaned = single ? stripScopeCategoriesFromQuery(raw, [single]) : raw;
+    const cleaned = single ? stripScopeCategoriesFromQuery(transliterated, [single]) : transliterated;
     return {
       tier: 2,
       scopeBadge: badge,
@@ -468,7 +480,7 @@ export function detectSearchScope4Tier(params: {
     scopeBadge: `सबै ${toDevanagariNum(totalPdfs)} PDF`,
     folderIds: [],
     folderLabels: [],
-    cleanedQuery: raw,
+    cleanedQuery: transliterated,
   };
 }
 

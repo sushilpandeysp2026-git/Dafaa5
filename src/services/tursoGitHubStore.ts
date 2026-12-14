@@ -494,6 +494,45 @@ export async function ensureTursoSchema(): Promise<Client> {
         updated_at TEXT NOT NULL
       )`,
       `CREATE INDEX IF NOT EXISTS idx_sabdakosh_word ON sabdakosh_entries(word)`,
+      `CREATE TABLE IF NOT EXISTS search_learning_rules (
+        id TEXT PRIMARY KEY NOT NULL,
+        kind TEXT NOT NULL,
+        label_ne TEXT NOT NULL,
+        roman_alias TEXT NOT NULL DEFAULT '',
+        deva_target TEXT NOT NULL DEFAULT '',
+        pattern_norm TEXT NOT NULL DEFAULT '',
+        query_tokens_json TEXT NOT NULL DEFAULT '[]',
+        target_pdf_path TEXT NOT NULL DEFAULT '',
+        target_pdf_name TEXT NOT NULL DEFAULT '',
+        target_section_id TEXT NOT NULL DEFAULT '',
+        weight_delta INTEGER NOT NULL DEFAULT 0,
+        created_by TEXT NOT NULL DEFAULT 'admin',
+        hit_count INTEGER NOT NULL DEFAULT 0,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )`,
+      `CREATE TABLE IF NOT EXISTS search_qa_logs (
+        id TEXT PRIMARY KEY NOT NULL,
+        timestamp TEXT NOT NULL,
+        source TEXT NOT NULL,
+        query TEXT NOT NULL,
+        normalized_query TEXT NOT NULL DEFAULT '',
+        scope_badge TEXT NOT NULL DEFAULT '',
+        matched_pdf_path TEXT NOT NULL DEFAULT '',
+        matched_pdf_name TEXT NOT NULL DEFAULT '',
+        matched_section TEXT NOT NULL DEFAULT '',
+        matched_updafa TEXT NOT NULL DEFAULT '',
+        item_count INTEGER NOT NULL DEFAULT 0,
+        auto_score INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'fair',
+        diagnostic_ne TEXT NOT NULL DEFAULT '',
+        unmapped_roman_json TEXT NOT NULL DEFAULT '[]',
+        user_rating TEXT NOT NULL DEFAULT '',
+        correction_json TEXT NOT NULL DEFAULT '',
+        improved_after_fix INTEGER NOT NULL DEFAULT 0
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_search_qa_logs_ts ON search_qa_logs(timestamp DESC)`,
     ];
     await client.batch(statements, 'write');
     try {
@@ -776,7 +815,8 @@ function mirrorJsonToLocalAndPublic(repoRelPath: string, serializedJson: string)
     repoRelPath === 'data/pdfs.json' ||
     repoRelPath === 'data/pdf_voice_index.json' ||
     repoRelPath === 'data/updafa_inventory.json' ||
-    repoRelPath === 'data/sabdakosh.json'
+    repoRelPath === 'data/sabdakosh.json' ||
+    repoRelPath === 'data/search_learning_rules.json'
   ) {
     try {
       const publicPath = path.resolve(process.cwd(), 'public', repoRelPath);
@@ -3160,3 +3200,502 @@ export async function syncSabdakoshToGitHub(
     commitMessage || `Sync data/sabdakosh.json to GitHub (${storageEntries.length} dictionary entries)`
   );
 }
+
+// ============================================================================
+// Search & Voice QA Logs + Self-Learning Rules (Turso + GitHub)
+// ============================================================================
+
+export interface PersistedSearchLearningRule {
+  id: string;
+  kind: 'synonym' | 'boost' | 'demote';
+  labelNe: string;
+  romanAlias?: string;
+  devaTarget?: string;
+  patternNorm: string;
+  queryTokens: string[];
+  targetPdfPath?: string;
+  targetPdfName?: string;
+  targetSectionId?: string;
+  weightDelta: number;
+  createdBy: 'user-feedback' | 'auto-rule' | 'admin';
+  createdAt: string;
+  hitCount: number;
+  enabled: boolean;
+}
+
+export interface PersistedSearchQaLog {
+  id: string;
+  timestamp: string;
+  source: 'voice' | 'quickfinder' | 'folder' | 'card' | 'benchmark';
+  query: string;
+  normalizedQuery: string;
+  scopeBadge: string;
+  matchedPdfPath?: string;
+  matchedPdfName?: string;
+  matchedSection?: string;
+  matchedUpdafa?: string;
+  itemCount: number;
+  autoScore: number;
+  status: 'good' | 'fair' | 'weak' | 'failed';
+  diagnosticNe: string;
+  unmappedRomanTokens: string[];
+  userRating: 'good' | 'bad' | null;
+  correction?: {
+    expectedPdfPath?: string;
+    expectedPdfName?: string;
+    expectedSection?: string;
+    addedSynonyms?: Array<{ roman: string; deva: string }>;
+    note?: string;
+  };
+  improvedAfterFix?: boolean;
+}
+
+function sanitizeLearningRuleInput(raw: Partial<PersistedSearchLearningRule>): PersistedSearchLearningRule | null {
+  const kindRaw = String(raw?.kind || '').trim();
+  const kind: PersistedSearchLearningRule['kind'] =
+    kindRaw === 'synonym' || kindRaw === 'boost' || kindRaw === 'demote' ? kindRaw : 'boost';
+  const id = clampStr(String(raw?.id || '').trim() || `rule_${Date.now().toString(36)}`, 120);
+  if (!id) return null;
+
+  const createdByRaw = String(raw?.createdBy || 'admin').trim();
+  const createdBy: PersistedSearchLearningRule['createdBy'] =
+    createdByRaw === 'user-feedback' || createdByRaw === 'auto-rule' || createdByRaw === 'admin'
+      ? createdByRaw
+      : 'admin';
+
+  const queryTokens = Array.isArray(raw?.queryTokens)
+    ? raw.queryTokens
+        .map(t => clampStr(String(t || '').trim(), 80))
+        .filter(Boolean)
+        .slice(0, 16)
+    : [];
+
+  const rawDelta = Number(raw?.weightDelta ?? 0);
+  const weightDelta = Number.isFinite(rawDelta)
+    ? Math.max(-500, Math.min(500, Math.round(rawDelta)))
+    : 0;
+
+  return {
+    id,
+    kind,
+    labelNe: clampStr(String(raw?.labelNe || 'सुधार नियम'), 240),
+    romanAlias: raw?.romanAlias ? clampStr(String(raw.romanAlias).trim().toLowerCase(), 120) : undefined,
+    devaTarget: raw?.devaTarget ? clampStr(String(raw.devaTarget).trim(), 120) : undefined,
+    patternNorm: clampStr(String(raw?.patternNorm || '').trim(), 240),
+    queryTokens,
+    targetPdfPath: raw?.targetPdfPath ? clampStr(String(raw.targetPdfPath).trim(), 500) : undefined,
+    targetPdfName: raw?.targetPdfName ? clampStr(String(raw.targetPdfName).trim(), 300) : undefined,
+    targetSectionId: raw?.targetSectionId ? clampStr(String(raw.targetSectionId).trim(), 80) : undefined,
+    weightDelta,
+    createdBy,
+    createdAt: clampStr(String(raw?.createdAt || new Date().toISOString()), 64),
+    hitCount: Math.max(0, Math.round(Number(raw?.hitCount ?? 0) || 0)),
+    enabled: raw?.enabled !== false,
+  };
+}
+
+export async function readSearchLearningRulesFromTurso(): Promise<{
+  tursoConfigured: boolean;
+  rules: PersistedSearchLearningRule[];
+}> {
+  if (isTursoConfigured()) {
+    try {
+      const rows = await runTursoRead(async client => {
+        const rs = await client.execute(
+          `SELECT id, kind, label_ne, roman_alias, deva_target, pattern_norm,
+                  query_tokens_json, target_pdf_path, target_pdf_name, target_section_id,
+                  weight_delta, created_by, hit_count, enabled, created_at
+           FROM search_learning_rules
+           ORDER BY created_at DESC`
+        );
+        return rs.rows;
+      });
+
+      const rules: PersistedSearchLearningRule[] = [];
+      for (const r of rows) {
+        let qTokens: string[] = [];
+        try {
+          const parsed = JSON.parse(String(r.query_tokens_json || '[]'));
+          if (Array.isArray(parsed)) qTokens = parsed.map(x => String(x || '')).filter(Boolean);
+        } catch {
+          qTokens = [];
+        }
+        const sanitized = sanitizeLearningRuleInput({
+          id: String(r.id || ''),
+          kind: String(r.kind || 'boost') as PersistedSearchLearningRule['kind'],
+          labelNe: String(r.label_ne || ''),
+          romanAlias: String(r.roman_alias || '') || undefined,
+          devaTarget: String(r.deva_target || '') || undefined,
+          patternNorm: String(r.pattern_norm || ''),
+          queryTokens: qTokens,
+          targetPdfPath: String(r.target_pdf_path || '') || undefined,
+          targetPdfName: String(r.target_pdf_name || '') || undefined,
+          targetSectionId: String(r.target_section_id || '') || undefined,
+          weightDelta: Number(r.weight_delta ?? 0),
+          createdBy: String(r.created_by || 'admin') as PersistedSearchLearningRule['createdBy'],
+          createdAt: String(r.created_at || ''),
+          hitCount: Number(r.hit_count ?? 0),
+          enabled: Number(r.enabled ?? 1) === 1,
+        });
+        if (sanitized) rules.push(sanitized);
+      }
+
+      if (rules.length > 0) {
+        return { tursoConfigured: true, rules };
+      }
+    } catch {
+      // fall through to GitHub/local JSON fallback
+    }
+  }
+
+  const fallback = await readFallbackJsonFromGitHubOrLocal<{
+    rules?: PersistedSearchLearningRule[];
+  }>('data/search_learning_rules.json');
+  const fallbackRules = Array.isArray(fallback?.rules)
+    ? (fallback!.rules
+        .map(r => sanitizeLearningRuleInput(r))
+        .filter(Boolean) as PersistedSearchLearningRule[])
+    : [];
+
+  return {
+    tursoConfigured: isTursoConfigured(),
+    rules: fallbackRules,
+  };
+}
+
+export async function syncSearchLearningRulesToGitHub(
+  commitMessage?: string
+): Promise<GitHubSyncResult> {
+  const current = await readSearchLearningRulesFromTurso();
+  const payload = {
+    updatedAt: new Date().toISOString(),
+    totalRules: current.rules.length,
+    rules: current.rules,
+  };
+  return commitJsonFileToGitHub(
+    'data/search_learning_rules.json',
+    payload,
+    commitMessage || `Sync ${current.rules.length} search self-learning rules to GitHub`
+  );
+}
+
+export async function upsertSearchLearningRuleToTursoAndGitHub(
+  rawRule: Partial<PersistedSearchLearningRule>,
+  options?: { skipGitHubSync?: boolean }
+): Promise<{
+  rule: PersistedSearchLearningRule | null;
+  totalRules: number;
+  githubSync?: GitHubSyncResult;
+}> {
+  const clean = sanitizeLearningRuleInput(rawRule);
+  if (!clean) {
+    const cur = await readSearchLearningRulesFromTurso();
+    return { rule: null, totalRules: cur.rules.length };
+  }
+  const nowIso = new Date().toISOString();
+
+  if (isTursoConfigured()) {
+    const client = await ensureTursoSchema();
+    await client.execute({
+      sql: `INSERT INTO search_learning_rules (
+              id, kind, label_ne, roman_alias, deva_target, pattern_norm,
+              query_tokens_json, target_pdf_path, target_pdf_name, target_section_id,
+              weight_delta, created_by, hit_count, enabled, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+              kind = excluded.kind,
+              label_ne = excluded.label_ne,
+              roman_alias = excluded.roman_alias,
+              deva_target = excluded.deva_target,
+              pattern_norm = excluded.pattern_norm,
+              query_tokens_json = excluded.query_tokens_json,
+              target_pdf_path = excluded.target_pdf_path,
+              target_pdf_name = excluded.target_pdf_name,
+              target_section_id = excluded.target_section_id,
+              weight_delta = excluded.weight_delta,
+              hit_count = MAX(search_learning_rules.hit_count, excluded.hit_count),
+              enabled = excluded.enabled,
+              updated_at = excluded.updated_at`,
+      args: [
+        clean.id,
+        clean.kind,
+        clean.labelNe,
+        clean.romanAlias || '',
+        clean.devaTarget || '',
+        clean.patternNorm,
+        JSON.stringify(clean.queryTokens || []),
+        clean.targetPdfPath || '',
+        clean.targetPdfName || '',
+        clean.targetSectionId || '',
+        clean.weightDelta,
+        clean.createdBy,
+        clean.hitCount,
+        clean.enabled ? 1 : 0,
+        clean.createdAt || nowIso,
+        nowIso,
+      ],
+    });
+  }
+
+  let githubSync: GitHubSyncResult | undefined;
+  const current = await readSearchLearningRulesFromTurso();
+  const mergedMap = new Map<string, PersistedSearchLearningRule>();
+  for (const r of current.rules) mergedMap.set(r.id, r);
+  mergedMap.set(clean.id, clean);
+  const allRules = Array.from(mergedMap.values()).sort((a, b) =>
+    String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+  );
+  const payload = {
+    updatedAt: nowIso,
+    totalRules: allRules.length,
+    rules: allRules,
+  };
+  mirrorJsonToLocalAndPublic('data/search_learning_rules.json', `${JSON.stringify(payload, null, 2)}\n`);
+
+  if (!options?.skipGitHubSync) {
+    githubSync = await commitJsonFileToGitHub(
+      'data/search_learning_rules.json',
+      payload,
+      `Update data/search_learning_rules.json (${allRules.length} rules)`
+    );
+  }
+
+  return { rule: clean, totalRules: allRules.length, githubSync };
+}
+
+export async function deleteSearchLearningRuleFromTursoAndGitHub(
+  ruleId: string,
+  options?: { skipGitHubSync?: boolean }
+): Promise<{ deleted: boolean; totalRules: number; githubSync?: GitHubSyncResult }> {
+  const cleanId = clampStr(String(ruleId || '').trim(), 120);
+  if (!cleanId) {
+    const cur = await readSearchLearningRulesFromTurso();
+    return { deleted: false, totalRules: cur.rules.length };
+  }
+
+  if (isTursoConfigured()) {
+    const client = await ensureTursoSchema();
+    await client.execute({
+      sql: `DELETE FROM search_learning_rules WHERE id = ?`,
+      args: [cleanId],
+    });
+  }
+
+  const current = await readSearchLearningRulesFromTurso();
+  const nextRules = current.rules.filter(r => r.id !== cleanId);
+  const payload = {
+    updatedAt: new Date().toISOString(),
+    totalRules: nextRules.length,
+    rules: nextRules,
+  };
+  mirrorJsonToLocalAndPublic('data/search_learning_rules.json', `${JSON.stringify(payload, null, 2)}\n`);
+
+  let githubSync: GitHubSyncResult | undefined;
+  if (!options?.skipGitHubSync) {
+    githubSync = await commitJsonFileToGitHub(
+      'data/search_learning_rules.json',
+      payload,
+      `Remove learning rule ${cleanId} (${nextRules.length} remaining)`
+    );
+  }
+
+  return { deleted: true, totalRules: nextRules.length, githubSync };
+}
+
+function sanitizeQaLogInput(raw: Partial<PersistedSearchQaLog>): PersistedSearchQaLog | null {
+  const query = clampStr(String(raw?.query || '').trim(), 400);
+  if (!query) return null;
+
+  const id = clampStr(String(raw?.id || '').trim() || `qa_${Date.now().toString(36)}`, 120);
+  const sourceRaw = String(raw?.source || 'quickfinder').trim();
+  const source: PersistedSearchQaLog['source'] =
+    sourceRaw === 'voice' ||
+    sourceRaw === 'quickfinder' ||
+    sourceRaw === 'folder' ||
+    sourceRaw === 'card' ||
+    sourceRaw === 'benchmark'
+      ? sourceRaw
+      : 'quickfinder';
+
+  const statusRaw = String(raw?.status || 'fair').trim();
+  const status: PersistedSearchQaLog['status'] =
+    statusRaw === 'good' || statusRaw === 'fair' || statusRaw === 'weak' || statusRaw === 'failed'
+      ? statusRaw
+      : 'fair';
+
+  const ratingRaw = raw?.userRating;
+  const userRating: PersistedSearchQaLog['userRating'] =
+    ratingRaw === 'good' || ratingRaw === 'bad' ? ratingRaw : null;
+
+  const autoScore = Math.max(0, Math.min(100, Math.round(Number(raw?.autoScore ?? 0) || 0)));
+  const itemCount = Math.max(0, Math.min(500, Math.round(Number(raw?.itemCount ?? 0) || 0)));
+
+  const unmappedRomanTokens = Array.isArray(raw?.unmappedRomanTokens)
+    ? raw.unmappedRomanTokens.map(t => clampStr(String(t || ''), 60)).filter(Boolean).slice(0, 12)
+    : [];
+
+  let correction: PersistedSearchQaLog['correction'] = undefined;
+  if (raw?.correction && typeof raw.correction === 'object') {
+    correction = {
+      expectedPdfPath: raw.correction.expectedPdfPath
+        ? clampStr(String(raw.correction.expectedPdfPath), 500)
+        : undefined,
+      expectedPdfName: raw.correction.expectedPdfName
+        ? clampStr(String(raw.correction.expectedPdfName), 300)
+        : undefined,
+      expectedSection: raw.correction.expectedSection
+        ? clampStr(String(raw.correction.expectedSection), 80)
+        : undefined,
+      note: raw.correction.note ? clampStr(String(raw.correction.note), 300) : undefined,
+      addedSynonyms: Array.isArray(raw.correction.addedSynonyms)
+        ? raw.correction.addedSynonyms
+            .map(s => ({
+              roman: clampStr(String(s?.roman || '').trim().toLowerCase(), 80),
+              deva: clampStr(String(s?.deva || '').trim(), 80),
+            }))
+            .filter(s => s.roman && s.deva)
+            .slice(0, 8)
+        : undefined,
+    };
+  }
+
+  return {
+    id,
+    timestamp: clampStr(String(raw?.timestamp || new Date().toISOString()), 64),
+    source,
+    query,
+    normalizedQuery: clampStr(String(raw?.normalizedQuery || ''), 400),
+    scopeBadge: clampStr(String(raw?.scopeBadge || 'सबै PDF'), 160),
+    matchedPdfPath: raw?.matchedPdfPath ? clampStr(String(raw.matchedPdfPath), 500) : undefined,
+    matchedPdfName: raw?.matchedPdfName ? clampStr(String(raw.matchedPdfName), 300) : undefined,
+    matchedSection: raw?.matchedSection ? clampStr(String(raw.matchedSection), 200) : undefined,
+    matchedUpdafa: raw?.matchedUpdafa ? clampStr(String(raw.matchedUpdafa), 120) : undefined,
+    itemCount,
+    autoScore,
+    status,
+    diagnosticNe: clampStr(String(raw?.diagnosticNe || ''), 400),
+    unmappedRomanTokens,
+    userRating,
+    correction,
+    improvedAfterFix: Boolean(raw?.improvedAfterFix),
+  };
+}
+
+export async function recordSearchQaLogToTurso(
+  rawLog: Partial<PersistedSearchQaLog>
+): Promise<{ saved: boolean; id?: string }> {
+  const clean = sanitizeQaLogInput(rawLog);
+  if (!clean) return { saved: false };
+  if (!isTursoConfigured()) return { saved: false, id: clean.id };
+
+  const client = await ensureTursoSchema();
+  await client.execute({
+    sql: `INSERT INTO search_qa_logs (
+            id, timestamp, source, query, normalized_query, scope_badge,
+            matched_pdf_path, matched_pdf_name, matched_section, matched_updafa,
+            item_count, auto_score, status, diagnostic_ne, unmapped_roman_json,
+            user_rating, correction_json, improved_after_fix
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            timestamp = excluded.timestamp,
+            auto_score = excluded.auto_score,
+            status = excluded.status,
+            diagnostic_ne = excluded.diagnostic_ne,
+            user_rating = CASE WHEN excluded.user_rating != '' THEN excluded.user_rating ELSE search_qa_logs.user_rating END,
+            correction_json = CASE WHEN excluded.correction_json != '' THEN excluded.correction_json ELSE search_qa_logs.correction_json END,
+            improved_after_fix = MAX(search_qa_logs.improved_after_fix, excluded.improved_after_fix)`,
+    args: [
+      clean.id,
+      clean.timestamp,
+      clean.source,
+      clean.query,
+      clean.normalizedQuery,
+      clean.scopeBadge,
+      clean.matchedPdfPath || '',
+      clean.matchedPdfName || '',
+      clean.matchedSection || '',
+      clean.matchedUpdafa || '',
+      clean.itemCount,
+      clean.autoScore,
+      clean.status,
+      clean.diagnosticNe,
+      JSON.stringify(clean.unmappedRomanTokens || []),
+      clean.userRating || '',
+      clean.correction ? JSON.stringify(clean.correction) : '',
+      clean.improvedAfterFix ? 1 : 0,
+    ],
+  });
+
+  // Trim logs beyond newest 500 rows to prevent unbounded growth
+  try {
+    await client.execute(
+      `DELETE FROM search_qa_logs WHERE id NOT IN (SELECT id FROM search_qa_logs ORDER BY timestamp DESC LIMIT 500)`
+    );
+  } catch {
+    // non-fatal cleanup
+  }
+
+  return { saved: true, id: clean.id };
+}
+
+export async function readSearchQaLogsFromTurso(limit = 200): Promise<PersistedSearchQaLog[]> {
+  if (!isTursoConfigured()) return [];
+  const safeLimit = Math.max(10, Math.min(500, Math.round(Number(limit) || 200)));
+  const rows = await runTursoRead(async client => {
+    const rs = await client.execute({
+      sql: `SELECT id, timestamp, source, query, normalized_query, scope_badge,
+                   matched_pdf_path, matched_pdf_name, matched_section, matched_updafa,
+                   item_count, auto_score, status, diagnostic_ne, unmapped_roman_json,
+                   user_rating, correction_json, improved_after_fix
+            FROM search_qa_logs
+            ORDER BY timestamp DESC
+            LIMIT ?`,
+      args: [safeLimit],
+    });
+    return rs.rows;
+  });
+
+  const logs: PersistedSearchQaLog[] = [];
+  for (const r of rows) {
+    let unmappedRomanTokens: string[] = [];
+    try {
+      const parsed = JSON.parse(String(r.unmapped_roman_json || '[]'));
+      if (Array.isArray(parsed)) unmappedRomanTokens = parsed.map(x => String(x || '')).filter(Boolean);
+    } catch {
+      unmappedRomanTokens = [];
+    }
+    let correction: PersistedSearchQaLog['correction'] = undefined;
+    try {
+      if (String(r.correction_json || '').trim()) {
+        correction = JSON.parse(String(r.correction_json));
+      }
+    } catch {
+      correction = undefined;
+    }
+    const ratingStr = String(r.user_rating || '').trim();
+    const clean = sanitizeQaLogInput({
+      id: String(r.id || ''),
+      timestamp: String(r.timestamp || ''),
+      source: String(r.source || 'quickfinder') as PersistedSearchQaLog['source'],
+      query: String(r.query || ''),
+      normalizedQuery: String(r.normalized_query || ''),
+      scopeBadge: String(r.scope_badge || ''),
+      matchedPdfPath: String(r.matched_pdf_path || '') || undefined,
+      matchedPdfName: String(r.matched_pdf_name || '') || undefined,
+      matchedSection: String(r.matched_section || '') || undefined,
+      matchedUpdafa: String(r.matched_updafa || '') || undefined,
+      itemCount: Number(r.item_count ?? 0),
+      autoScore: Number(r.auto_score ?? 0),
+      status: String(r.status || 'fair') as PersistedSearchQaLog['status'],
+      diagnosticNe: String(r.diagnostic_ne || ''),
+      unmappedRomanTokens,
+      userRating: ratingStr === 'good' || ratingStr === 'bad' ? ratingStr : null,
+      correction,
+      improvedAfterFix: Number(r.improved_after_fix ?? 0) === 1,
+    });
+    if (clean) logs.push(clean);
+  }
+  return logs;
+}
+
+

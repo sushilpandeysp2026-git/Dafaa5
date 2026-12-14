@@ -404,7 +404,7 @@ app.all('/api/save-summary', express.json({ limit: '15mb' }), (req, res) => {
 app.all('/api/daily-backup', express.json({ limit: '2mb' }), (req, res) => {
   void dailyBackupApiHandler(req, res);
 });
-app.get('/api/sync-parity', (req, res) => {
+app.all('/api/sync-parity', express.json({ limit: '1mb' }), (req, res) => {
   void syncParityApiHandler(req, res);
 });
 app.all('/api/user-gemini-key', express.json({ limit: '64kb' }), (req, res) => {

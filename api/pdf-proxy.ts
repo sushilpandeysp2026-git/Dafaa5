@@ -147,6 +147,65 @@ export default async function handler(req: any, res: any) {
 
   const resolvedAlias = resolveAliasPath(clean);
   const staticUrl = encodeStaticSegments(resolvedAlias);
-  res.setHeader('Cache-Control', 'public, max-age=86400');
+  const host = String(req.headers?.['x-forwarded-host'] || req.headers?.host || '').trim();
+  const proto = String(req.headers?.['x-forwarded-proto'] || 'https').trim();
+
+  if (host) {
+    try {
+      const headCtrl = new AbortController();
+      const headTimer = setTimeout(() => headCtrl.abort(), 2500);
+      const headResp = await fetch(`${proto}://${host}${staticUrl}`, {
+        method: 'HEAD',
+        signal: headCtrl.signal,
+      }).finally(() => clearTimeout(headTimer));
+      if (headResp.ok) {
+        res.setHeader('Cache-Control', 'public, max-age=86400, s-maxage=604800');
+        return res.redirect(307, staticUrl);
+      }
+    } catch {
+      // Static file probe timed out or missed; fall back to GitHub Raw below
+    }
+  }
+
+  const repo = (process.env.GITHUB_PDF_REPO || 'sushilpandeysp2026-git/Dafa').trim();
+  const branch = (process.env.GITHUB_PDF_BRANCH || 'main').trim();
+  const ghHeaders: Record<string, string> = {};
+  if (process.env.GITHUB_TOKEN) {
+    ghHeaders.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
+  }
+  const ghBasePath = resolvedAlias
+    .split('/')
+    .filter(Boolean)
+    .map(encodeURIComponent)
+    .join('/');
+  const ghUrls = [
+    `https://raw.githubusercontent.com/${repo}/${branch}/public/${ghBasePath}`,
+    `https://raw.githubusercontent.com/${repo}/${branch}/${ghBasePath}`,
+  ];
+
+  for (const ghUrl of ghUrls) {
+    try {
+      const ghResp = await fetch(ghUrl, { headers: ghHeaders });
+      if (!ghResp.ok) continue;
+      const buf = Buffer.from(await ghResp.arrayBuffer());
+      if (buf.byteLength < 64) continue;
+      const isDownload = String(req.query?.download || '') === '1';
+      const downloadName = path.basename(resolvedAlias).replace(/["\r\n]/g, '');
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader(
+        'Content-Disposition',
+        isDownload
+          ? `attachment; filename*=UTF-8''${encodeURIComponent(downloadName)}`
+          : 'inline'
+      );
+      res.setHeader('Cache-Control', 'public, max-age=86400, s-maxage=604800, stale-while-revalidate=2592000');
+      res.setHeader('Content-Length', String(buf.byteLength));
+      return res.status(200).send(buf);
+    } catch {
+      // Try next GitHub URL
+    }
+  }
+
+  res.setHeader('Cache-Control', 'public, max-age=300');
   return res.redirect(307, staticUrl);
 }

@@ -80,6 +80,8 @@ import {
   stopLocalNepaliSpeech,
   type LocalPortalAiSearchResult,
 } from '../utils/portalSmartSearch';
+import { hydrateSharedLearningRules } from '../services/searchQaSyncService';
+import { SearchFeedbackControls } from './SearchFeedbackControls';
 
 interface QuickFinderBarProps {
   isAdminOrOwner?: boolean;
@@ -198,15 +200,22 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
   const [isSpeakingLocalAi, setIsSpeakingLocalAi] = useState(false);
   const localAiSeqRef = React.useRef(0);
 
-  const rowDafaMap = useMemo(() => {
-    const m = new Map<LegalRow, StoredDafaSummaryRecord>();
-    const canonicalIdx = getCachedCanonicalDafaLookupIndex(cachedDafaMap);
-    for (const r of allRows) {
-      const rec = findBestDafaRecordForRow(r, cachedDafaMap, canonicalIdx);
-      if (rec) m.set(r, rec);
-    }
-    return m;
-  }, [allRows, cachedDafaMap]);
+  React.useEffect(() => {
+    void hydrateSharedLearningRules();
+  }, []);
+
+  const canonicalDafaIdx = useMemo(
+    () => getCachedCanonicalDafaLookupIndex(cachedDafaMap),
+    [cachedDafaMap]
+  );
+
+  const rowDafaMap = useMemo(
+    () => ({
+      get: (r: LegalRow): StoredDafaSummaryRecord | undefined =>
+        findBestDafaRecordForRow(r, cachedDafaMap, canonicalDafaIdx),
+    }),
+    [cachedDafaMap, canonicalDafaIdx]
+  );
 
   const pdfSummaryLookup = useMemo(
     () => buildPdfSummaryLookupByRow(cachedPdfSummaries),
@@ -974,6 +983,30 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
                 </div>
               ))}
             </div>
+
+            <SearchFeedbackControls
+              source="quickfinder"
+              query={submittedQuery}
+              scopeBadge={localAiResult.scope.scopeDecision.scopeBadge}
+              scopeTier={localAiResult.scope.scopeDecision.tier}
+              elapsedMs={localAiResult.elapsedMs}
+              spokenReply={localAiResult.spokenReply}
+              items={localAiResult.items.map(it => ({
+                pdfPath: it.pdfPath,
+                pdfName: it.pdfName,
+                cleanPdfTitle: it.cleanPdfTitle,
+                sectionCitation: it.sectionCitation,
+                sectionTitle: it.sectionTitle,
+                matchedUpdafaLabel: it.matchedUpdafaLabel,
+                conciseSummary: it.conciseSummary,
+                score: it.score,
+                hasDafaRec: Boolean(it.dafaRec),
+              }))}
+              documents={documents || []}
+              onRetryQuery={() => {
+                void runLocalAiEngine(submittedQuery);
+              }}
+            />
           </div>
         )}
 
@@ -1515,9 +1548,26 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
           )}
 
           {effectiveTotalMatches === 0 && searchResult.pdfSummaryMatches.length === 0 ? (
-            <div className="rounded-lg bg-slate-50 border border-slate-200 p-4 text-center text-xs text-slate-500">
-              “{submittedQuery}” सँग मिल्दो कुनै दफा, धारा, अनुसूची वा PDF सारांश संग्रहमा फेला परेन।
-              {!useGoogleSearch && ' PDF + बाह्य इन्टरनेटबाट खोज्न "बाह्य इन्टरनेट" चेकमार्कमा टिक लगाउनुहोस्।'}
+            <div className="rounded-lg bg-slate-50 border border-slate-200 p-4 space-y-2.5 text-center text-xs text-slate-500">
+              <div>
+                “{submittedQuery}” सँग मिल्दो कुनै दफा, धारा, अनुसूची वा PDF सारांश संग्रहमा फेला परेन।
+                {!useGoogleSearch && ' PDF + बाह्य इन्टरनेटबाट खोज्न "बाह्य इन्टरनेट" चेकमार्कमा टिक लगाउनुहोस्।'}
+              </div>
+              {!localAiLoading && (!localAiResult || localAiResult.items.length === 0) && (
+                <div className="text-left">
+                  <SearchFeedbackControls
+                    source="quickfinder"
+                    query={submittedQuery}
+                    scopeBadge={localAiResult?.scope.scopeDecision.scopeBadge || 'सबै PDF'}
+                    scopeTier={localAiResult?.scope.scopeDecision.tier}
+                    items={[]}
+                    documents={documents || []}
+                    onRetryQuery={() => {
+                      void runLocalAiEngine(submittedQuery);
+                    }}
+                  />
+                </div>
+              )}
             </div>
           ) : effectiveTotalMatches > 0 ? (
             <div className="space-y-2 max-h-[380px] overflow-y-auto pr-1">

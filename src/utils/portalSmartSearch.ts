@@ -43,6 +43,10 @@ import {
   type AnalyzedLegalQuery,
 } from './legalQueryIntent';
 import {
+  computeLearnedRuleDeltaForRow,
+  getLearnedTargetPdfHintsForQuery,
+} from './searchQualityEngine';
+import {
   buildLivePortalPdfRegistry,
   detectSearchScope4Tier,
   filterDocsAndRowsByFolderIds,
@@ -277,8 +281,11 @@ function scoreSingleDocumentAgainstClause(
         );
       });
       if (hitQ) {
+        const qf = foldNepaliPhonetic(hitQ);
         matchedTitleTokenCount++;
-        matchedQuerySet.add(hitQ);
+        if (hitQ === tTok || qf === tf || Math.abs(qf.length - tf.length) <= 2) {
+          matchedQuerySet.add(hitQ);
+        }
         score += 78;
       } else if (tf.length >= 4 && qCompact.includes(tf)) {
         matchedTitleTokenCount++;
@@ -725,8 +732,11 @@ function buildSectionCitationLabel(row: LegalRow): { citation: string; title: st
 }
 
 /**
- * Formats multi-PDF + section + pinpoint single-updafa spoken answer cleanly:
- * "यो व्यवस्था [PDF 1] को [दफा X — Title] ([Updafa]) मा [सारांश] भनेर छ, र अर्को [PDF 2] को [दफा Y — Title] मा [सारांश] छ।"
+ * Formats multi-PDF OR multi-section-inside-same-PDF spoken answers cleanly:
+ * - Same PDF, multiple sections:
+ *   "यो व्यवस्था [PDF] को [N] वटा [धारा/दफा]मा छन्। [धारा/दफा X (Title)] (, उपधारा ...) मा "[सारांश]" भन्ने व्यवस्था छ, ... र [धारा/दफा Z ...] मा "[सारांश]" भन्ने व्यवस्था छ।"
+ * - Multiple PDFs:
+ *   "यो व्यवस्था [PDF 1] को [दफा X — Title] ([Updafa]) मा [सारांश] भनेर छ, र अर्को [PDF 2] को [दफा Y — Title] मा [सारांश] भनेर उल्लेख छ।"
  */
 export function formatMultiPdfSpokenAnswer(
   items: LocalPortalAiAnswerItem[]
@@ -740,29 +750,63 @@ export function formatMultiPdfSpokenAnswer(
       folderName: it.folderName,
     });
     const titlePart = it.sectionTitle ? ` (${it.sectionTitle})` : '';
-    const updafaPart = it.matchedUpdafaLabel
-      ? `, ${it.matchedUpdafaLabel}${it.matchedUpdafaTitle ? ` (${it.matchedUpdafaTitle})` : ''}`
-      : '';
+    const summaryClean = String(it.conciseSummary || '').trim();
+    const updafaPart =
+      it.matchedUpdafaLabel && !/^(?:उपधारा|उपदफा|उपनियम)/.test(summaryClean)
+        ? `, ${it.matchedUpdafaLabel}${it.matchedUpdafaTitle ? ` (${it.matchedUpdafaTitle})` : ''}`
+        : '';
     return cleanSpokenNepali(
-      `यो व्यवस्था ${it.cleanPdfTitle} को ${it.sectionCitation}${titlePart}${updafaPart} मा ${it.conciseSummary}`,
+      `यो व्यवस्था ${it.cleanPdfTitle} को ${it.sectionCitation}${titlePart}${updafaPart} मा ${summaryClean}`,
       { isConstitution: isConst }
     );
   }
 
-  const clauses = items.slice(0, 3).map((it, idx) => {
+  const limited = items.slice(0, 4);
+  const allConst = limited.every(i =>
+    isConstitutionDocument({ pdfName: i.pdfName, pdfPath: i.pdfPath, folderName: i.folderName })
+  );
+  const uniquePdfKeys = new Set(
+    limited.map(i => canonicalDedupDocKey(i.pdfName || i.pdfPath) || i.pdfPath || i.cleanPdfTitle)
+  );
+
+  // Same PDF with multiple matching sections / dharas / dafas
+  if (uniquePdfKeys.size === 1) {
+    const lead = limited[0];
+    const allAnusuchi = limited.every(i => i.sectionCitation.startsWith('अनुसूची'));
+    const unitPlural = allAnusuchi ? 'अनुसूचीमा' : allConst ? 'धारामा' : 'दफामा';
+    const secClauses = limited.map(it => {
+      const titlePart = it.sectionTitle ? ` (${it.sectionTitle})` : '';
+      const summaryClean = String(it.conciseSummary || '').replace(/[।.\s]+$/, '').trim();
+      const updafaPart =
+        it.matchedUpdafaLabel && !/^(?:उपधारा|उपदफा|उपनियम)/.test(summaryClean)
+          ? `, ${it.matchedUpdafaLabel}${it.matchedUpdafaTitle ? ` (${it.matchedUpdafaTitle})` : ''}`
+          : '';
+      return `${it.sectionCitation}${titlePart}${updafaPart} मा "${summaryClean}" भन्ने व्यवस्था छ`;
+    });
+    const joinedClauses =
+      secClauses.length === 2
+        ? `${secClauses[0]}, र ${secClauses[1]}`
+        : `${secClauses.slice(0, -1).join(', ')}, र ${secClauses[secClauses.length - 1]}`;
+    return cleanSpokenNepali(
+      `यो व्यवस्था ${lead.cleanPdfTitle} को ${convertAsciiDigitsToDevanagari(String(limited.length))} वटा ${unitPlural} छन्। ${joinedClauses}।`,
+      { isConstitution: allConst }
+    );
+  }
+
+  // Distinct PDFs
+  const multiSlice = limited.slice(0, 3);
+  const clauses = multiSlice.map((it, idx) => {
     const titlePart = it.sectionTitle ? ` (${it.sectionTitle})` : '';
-    const updafaPart = it.matchedUpdafaLabel
-      ? `, ${it.matchedUpdafaLabel}${it.matchedUpdafaTitle ? ` (${it.matchedUpdafaTitle})` : ''}`
-      : '';
+    const summaryClean = String(it.conciseSummary || '').replace(/[।.\s]+$/, '').trim();
+    const updafaPart =
+      it.matchedUpdafaLabel && !/^(?:उपधारा|उपदफा|उपनियम)/.test(summaryClean)
+        ? `, ${it.matchedUpdafaLabel}${it.matchedUpdafaTitle ? ` (${it.matchedUpdafaTitle})` : ''}`
+        : '';
     const prefix = idx === 0 ? 'यो व्यवस्था ' : 'अर्को ';
-    const suffix = idx < items.slice(0, 3).length - 1 ? ' भनेर छ' : ' भनेर उल्लेख छ';
-    const summaryClean = String(it.conciseSummary || '').replace(/[।.\s]+$/, '');
+    const suffix = idx < multiSlice.length - 1 ? ' भनेर छ' : ' भनेर उल्लेख छ';
     return `${prefix}${it.cleanPdfTitle} को ${it.sectionCitation}${titlePart}${updafaPart} मा "${summaryClean}"${suffix}`;
   });
 
-  const allConst = items.every(i =>
-    isConstitutionDocument({ pdfName: i.pdfName, pdfPath: i.pdfPath, folderName: i.folderName })
-  );
   return cleanSpokenNepali(`${clauses.join(', र ')}।`, { isConstitution: allConst });
 }
 
@@ -809,10 +853,10 @@ export async function runLocalPortalAiSearch(params: {
   const intentMeta = detectNepaliLegalIntent(effectiveQ);
   const translitQ = transliterateRomanQuestionTokens(effectiveQ) || effectiveQ;
 
-  // Trigger silent background AI preload if needed without blocking indefinitely
+  // Trigger silent background AI preload on capable connections without blocking live search
   const aiStatus = getSemanticBrainStatus();
   if (aiStatus === 'idle' || aiStatus === 'preloading') {
-    triggerAiPreloadNow(true);
+    triggerAiPreloadNow(false);
   }
 
   let activeDafaMap = params.cachedDafaMap || new Map<string, StoredDafaSummaryRecord>();
@@ -833,14 +877,15 @@ export async function runLocalPortalAiSearch(params: {
     intentAnalysis: intentMeta,
   });
 
-  // (c) Semantic AI hybrid brain (MiniLM-L12-v2 + Fuse)
+  // (c) Semantic AI hybrid brain (MiniLM-L12-v2 + Fuse, reusing precomputed BM25 hits)
   const hybridRes = await querySemanticBrainHybrid(
     effectiveQ,
     scope.scopedRows,
     activeDafaMap,
     params.presetScope?.type === 'pdf' ? 12 : 16,
     scope.scopedPdfSummaries,
-    analyzedIntent
+    analyzedIntent,
+    { precomputedBm25Hits: bm25Hits }
   );
 
   // Merge scores per LegalRow reference
@@ -865,7 +910,23 @@ export async function runLocalPortalAiSearch(params: {
     addScore(hh.row, pts);
   }
 
-  // Updafa-title aware bonus for rows already in cachedDafaMap
+  // Inject learned PDF hints when active self-learning boost rules point to specific PDFs
+  const hintedDocs = getLearnedTargetPdfHintsForQuery(params.query, scope.scopedDocs);
+  if (hintedDocs.length > 0) {
+    const hintedPathSet = new Set(hintedDocs.map(d => d.path));
+    let injectedPerDoc = 0;
+    for (const r of scope.scopedRows) {
+      if (!hintedPathSet.has(r.pdf_path)) continue;
+      const { totalDelta } = computeLearnedRuleDeltaForRow({ query: params.query, row: r });
+      if (totalDelta > 0 || !rowScoreMap.has(r)) {
+        addScore(r, Math.max(190, totalDelta));
+        injectedPerDoc++;
+        if (injectedPerDoc >= 18) break;
+      }
+    }
+  }
+
+  // Updafa-title aware bonus for rows already in cachedDafaMap + self-learning rule delta
   const subjectFolded = analyzedIntent.subjectTokens.map(t => foldNepaliPhonetic(t)).filter(Boolean);
   for (const [row, sc] of rowScoreMap.entries()) {
     const rec = getRec(row);
@@ -884,7 +945,8 @@ export async function runLocalPortalAiSearch(params: {
       bonus += isLinkingCompendiumFolder(row.folder_name || row.pdf_path) ? -80 : 45;
     }
     bonus += Math.round((getLegalAuthorityRank(row.pdf_name || row.pdf_path) || 0) * 0.15);
-    rowScoreMap.set(row, sc + bonus);
+    const learnedDelta = computeLearnedRuleDeltaForRow({ query: params.query, row }).totalDelta;
+    rowScoreMap.set(row, sc + bonus + learnedDelta);
   }
 
   const rankedRows = Array.from(rowScoreMap.entries())
@@ -894,17 +956,20 @@ export async function runLocalPortalAiSearch(params: {
   const rescuedRows = rankedRows.slice(0, 25).map(r => r.row);
 
   // Pick top representative hits:
-  // - If inside a single PDF card OR Tier-1 single PDF: keep up to 3 top distinct sections from that PDF
-  // - If across portal/folder/multi-PDF: pick top 1–2 highest-scoring section(s) from up to maxDistinctPdfs distinct PDFs!
+  // - If inside a single PDF card OR Tier-1 single PDF: keep up to 4 top distinct sections from that PDF
+  // - If across portal/folder/multi-PDF: pick top section(s) from up to maxDistinctPdfs distinct PDFs!
   const chosenHits: Array<{ row: LegalRow; score: number }> = [];
-  const allowSameDocMulti = params.presetScope?.type === 'pdf' || scope.scopedDocs.length === 1;
+  const allowSameDocMulti =
+    params.presetScope?.type === 'pdf' ||
+    scope.scopedDocs.length === 1 ||
+    (scope.scopeDecision.tier === 1 && (scope.scopeDecision.lockedTargetPdfNames?.length || 0) === 1);
   const seenDocDedup = new Set<string>();
   const seenSecKeys = new Set<string>();
   const topScore = rankedRows[0]?.score || 0;
 
   for (const cand of rankedRows) {
     // Drop very weak distant tail relative to best hit
-    if (chosenHits.length > 0 && cand.score < Math.max(45, topScore * 0.42)) {
+    if (chosenHits.length > 0 && cand.score < Math.max(45, topScore * 0.40)) {
       continue;
     }
     const dKey =
@@ -917,7 +982,7 @@ export async function runLocalPortalAiSearch(params: {
     if (!allowSameDocMulti) {
       if (seenDocDedup.has(dKey)) continue;
       if (seenDocDedup.size >= maxPdfs) break;
-    } else if (chosenHits.length >= 3) {
+    } else if (chosenHits.length >= 4) {
       break;
     }
 
@@ -938,7 +1003,12 @@ export async function runLocalPortalAiSearch(params: {
     );
     if (missingPaths.length > 0) {
       const shardResults = await Promise.all(
-        missingPaths.map(p => ensurePdfDafaShardLoaded(p).catch(() => []))
+        missingPaths.map(p =>
+          Promise.race([
+            ensurePdfDafaShardLoaded(p).catch(() => []),
+            new Promise<StoredDafaSummaryRecord[]>(res => setTimeout(() => res([]), 1500)),
+          ])
+        )
       );
       const merged = new Map(activeDafaMap);
       let added = false;

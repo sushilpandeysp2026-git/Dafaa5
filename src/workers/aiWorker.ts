@@ -367,6 +367,8 @@ async function handleSemanticSearch(requestId: string, query: string, topK = 6) 
 
     const limit = Math.max(1, Math.min(100, topK));
     const topMatches: Array<{ idx: number; score: number }> = [];
+    let minIdx = 0;
+    let minScore = -Infinity;
 
     for (let i = 0; i < count; i++) {
       const offset = i * dim;
@@ -374,12 +376,32 @@ async function handleSemanticSearch(requestId: string, query: string, topK = 6) 
       for (let d = 0; d < dim; d++) {
         dot += qVec[d] * mat[offset + d];
       }
-      if (topMatches.length < limit || dot > topMatches[topMatches.length - 1].score) {
+      if (topMatches.length < limit) {
         topMatches.push({ idx: i, score: dot });
-        topMatches.sort((a, b) => b.score - a.score);
-        if (topMatches.length > limit) topMatches.length = limit;
+        if (topMatches.length === limit) {
+          minIdx = 0;
+          minScore = topMatches[0].score;
+          for (let k = 1; k < topMatches.length; k++) {
+            if (topMatches[k].score < minScore) {
+              minScore = topMatches[k].score;
+              minIdx = k;
+            }
+          }
+        }
+      } else if (dot > minScore) {
+        topMatches[minIdx] = { idx: i, score: dot };
+        minIdx = 0;
+        minScore = topMatches[0].score;
+        for (let k = 1; k < topMatches.length; k++) {
+          if (topMatches[k].score < minScore) {
+            minScore = topMatches[k].score;
+            minIdx = k;
+          }
+        }
       }
     }
+
+    topMatches.sort((a, b) => b.score - a.score);
 
     postOut({
       type: 'SEARCH_RESULT',

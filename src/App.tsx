@@ -379,18 +379,23 @@ export default function App() {
     [githubDiffs, approvedUploads, documents]
   );
 
-  const totalSectionCount = useMemo(() => {
+  const { totalSectionCount, totalScheduleCount } = useMemo(() => {
     if (allRows.length > 0) {
-      return allRows.filter(r => !isAnusuchiRow(r) && !!r.section_id).length;
+      let sections = 0;
+      let schedules = 0;
+      for (const r of allRows) {
+        if (isAnusuchiRow(r)) schedules++;
+        else if (r.section_id) sections++;
+      }
+      return { totalSectionCount: sections, totalScheduleCount: schedules };
     }
-    return documents.reduce((sum, d) => sum + (Number(d.totalSections) || 0), 0);
-  }, [allRows, documents]);
-
-  const totalScheduleCount = useMemo(() => {
-    if (allRows.length > 0) {
-      return allRows.filter(r => isAnusuchiRow(r)).length;
+    let sections = 0;
+    let schedules = 0;
+    for (const d of documents) {
+      sections += Number(d.totalSections) || 0;
+      schedules += Number(d.totalSchedules) || 0;
     }
-    return documents.reduce((sum, d) => sum + (Number(d.totalSchedules) || 0), 0);
+    return { totalSectionCount: sections, totalScheduleCount: schedules };
   }, [allRows, documents]);
 
   // Navigation tab state - serial order default 'folder-1'
@@ -1831,8 +1836,8 @@ export default function App() {
   }, [activeTab]);
   const isFolderView = Boolean(activeFolderConfig) || activeTab === 'folder-13';
 
-  const getVoiceActiveContext = useCallback((transcript?: string) => {
-    const mdDocObj = documents.find(d => d.filename === mdSyncDoc);
+  const getVoiceActiveContext = useCallback((transcript?: string, includeCloudHints = false) => {
+    const mdDocObj = mdSyncDoc ? documents.find(d => d.filename === mdSyncDoc) : undefined;
     const activeModalRec = activeModalRow
       ? findBestDafaRecordForRow(activeModalRow, cachedDafaMap) ||
         cachedDafaMap.get(buildDafaSummaryDocId(activeModalRow))
@@ -1858,81 +1863,89 @@ export default function App() {
         })
       : '';
 
-    let matchedRowSnippets: string[] = [];
-    const cleanTranscript = (transcript || '').trim();
-    if (cleanTranscript) {
-      const { docGroups } = groupPortalSearchMatchesByDocument(
-        cleanTranscript,
-        {
-          allRows,
-          documents,
-          cachedDafaMap,
-          cachedPdfSummaries,
-        },
-        6
-      );
+    const matchedRowSnippets: string[] = [];
+    let dedupAvailableDocs: Array<{
+      filename: string;
+      path: string;
+      folderId: string;
+      folderName: string;
+    }> = [];
 
-      for (const grp of docGroups.slice(0, 5)) {
-        for (const { row: r, rec } of grp.sections.slice(0, 2)) {
-          const isAnu = isAnusuchiRow(r);
-          const isConst = /संविधान|संबिधान|constitution/i.test(
-            `${r.pdf_name || ''} ${r.pdf_path || ''} ${r.folder_name || ''}`
-          );
-          const secUnit = isConst ? 'धारा' : r.type || 'दफा';
-          const secId = isAnu ? r.anusuchi_id || 'अनुसूची' : `${secUnit} ${r.section_id || ''}`.trim();
-          const secTitle = (
-            isAnu ? r.anusuchi_title || r.title_name : r.title_name || r.anusuchi_title || ''
-          ).trim();
-          const secLabel = `${secId}${secTitle ? ` — ${secTitle}` : ''}`.trim();
-          const pg = r.title_page || r.anusuchi_print_page || '1';
-          const updafaLines = Array.isArray(rec?.updafaItems)
-            ? rec.updafaItems
-                .map(u => `${u.label || ''} ${u.title || ''}: ${u.summaryNepali || ''}`.trim())
+    if (includeCloudHints) {
+      const cleanTranscript = (transcript || '').trim();
+      if (cleanTranscript) {
+        const { docGroups } = groupPortalSearchMatchesByDocument(
+          cleanTranscript,
+          {
+            allRows,
+            documents,
+            cachedDafaMap,
+            cachedPdfSummaries,
+          },
+          6
+        );
+
+        for (const grp of docGroups.slice(0, 5)) {
+          for (const { row: r, rec } of grp.sections.slice(0, 2)) {
+            const isAnu = isAnusuchiRow(r);
+            const isConst = /संविधान|संबिधान|constitution/i.test(
+              `${r.pdf_name || ''} ${r.pdf_path || ''} ${r.folder_name || ''}`
+            );
+            const secUnit = isConst ? 'धारा' : r.type || 'दफा';
+            const secId = isAnu ? r.anusuchi_id || 'अनुसूची' : `${secUnit} ${r.section_id || ''}`.trim();
+            const secTitle = (
+              isAnu ? r.anusuchi_title || r.title_name : r.title_name || r.anusuchi_title || ''
+            ).trim();
+            const secLabel = `${secId}${secTitle ? ` — ${secTitle}` : ''}`.trim();
+            const pg = r.title_page || r.anusuchi_print_page || '1';
+            const updafaLines = Array.isArray(rec?.updafaItems)
+              ? rec.updafaItems
+                  .map(u => `${u.label || ''} ${u.title || ''}: ${u.summaryNepali || ''}`.trim())
+                  .filter(Boolean)
+              : [];
+            const rawSum =
+              [
+                rec?.summaryNepali || '',
+                updafaLines.length > 0 ? '' : rec?.updafaSummary || '',
+                ...updafaLines,
+                ...(rec?.keyObligations || []),
+              ]
                 .filter(Boolean)
-            : [];
-          const rawSum =
-            [
-              rec?.summaryNepali || '',
-              updafaLines.length > 0 ? '' : rec?.updafaSummary || '',
-              ...updafaLines,
-              ...(rec?.keyObligations || []),
-            ]
-              .filter(Boolean)
-              .join(' | ') ||
-            buildRowSummarySearchText(rec) ||
-            'शीर्षक विवरण उपलब्ध छ।';
-          matchedRowSnippets.push(
-            `[${grp.folderName || r.folder_name} -> ${grp.cleanTitle}, पृ.${pg}] ${secLabel}: ${rawSum.replace(/\s+/g, ' ').trim().slice(0, 1200)}`
-          );
+                .join(' | ') ||
+              buildRowSummarySearchText(rec) ||
+              'शीर्षक विवरण उपलब्ध छ।';
+            matchedRowSnippets.push(
+              `[${grp.folderName || r.folder_name} -> ${grp.cleanTitle}, पृ.${pg}] ${secLabel}: ${rawSum.replace(/\s+/g, ' ').trim().slice(0, 1200)}`
+            );
+          }
         }
       }
-    }
 
-    // Deduplicate availableDocs index (suppress Folder 10/11/12 repeats when primary folder has same doc)
-    const primaryKeys = new Set<string>();
-    for (const d of documents) {
-      if (!isLinkingCompendiumFolder(d.folderId || d.folderName || d.path)) {
-        const k = canonicalDedupDocKey(d.filename || d.path);
-        if (k) primaryKeys.add(k);
+      const primaryKeys = new Set<string>();
+      for (const d of documents) {
+        if (!isLinkingCompendiumFolder(d.folderId || d.folderName || d.path)) {
+          const k = canonicalDedupDocKey(d.filename || d.path);
+          if (k) primaryKeys.add(k);
+        }
       }
+      const seenDocIndexKeys = new Set<string>();
+      dedupAvailableDocs = documents
+        .filter(d => {
+          const k = canonicalDedupDocKey(d.filename || d.path);
+          if (!k) return true;
+          const isLink = isLinkingCompendiumFolder(d.folderId || d.folderName || d.path);
+          if (isLink && primaryKeys.has(k)) return false;
+          if (seenDocIndexKeys.has(k)) return false;
+          seenDocIndexKeys.add(k);
+          return true;
+        })
+        .map(d => ({
+          filename: d.filename,
+          path: d.path,
+          folderId: d.folderId,
+          folderName: d.folderName,
+        }));
     }
-    const seenDocIndexKeys = new Set<string>();
-    const dedupAvailableDocs = documents
-      .filter(d => {
-        const k = canonicalDedupDocKey(d.filename || d.path);
-        if (!k) return true;
-        const isLink = isLinkingCompendiumFolder(d.folderId || d.folderName || d.path);
-        if (isLink && primaryKeys.has(k)) return false;
-        if (seenDocIndexKeys.has(k)) return false;
-        seenDocIndexKeys.add(k);
-        return true;
-      })
-      .map(d => ({
-        filename: d.filename,
-        path: d.path,
-        folderId: d.folderId,
-        folderName: d.folderName,
-      }));
 
     return {
       activeTab,
@@ -2607,6 +2620,9 @@ export default function App() {
                   onRefreshSabdakosh={async (force = true) => {
                     await refreshMasterStore(force);
                   }}
+                  allRows={allRows}
+                  cachedDafaMap={cachedDafaMap}
+                  cachedPdfSummaries={cachedPdfSummaries}
                 />
               </Suspense>
             )}

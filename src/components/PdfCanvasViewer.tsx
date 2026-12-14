@@ -289,12 +289,14 @@ function box2dToCanvasBox(
   return { x, y, w, h };
 }
 
+const EMPTY_AMENDMENTS: OrdinanceSectionAmendment[] = [];
+
 export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
   pdfPath,
   page,
   title,
   highlightText,
-  ordinanceAmendments = [],
+  ordinanceAmendments = EMPTY_AMENDMENTS,
   onOpenOrdinancePdf,
   suspended = false,
   allowDownload = false,
@@ -696,12 +698,17 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
       onNumPagesRef.current?.(doc.numPages);
     };
 
-    // Pass 2 fallback: direct fetch -> ArrayBuffer -> pdfjs (bypasses proxy Range/206/stream glitches on mobile or shared proxies)
+    const failedStatic404Urls = new Set<string>();
+
+    // Pass 2 fallback: direct fetch -> ArrayBuffer -> pdfjs (skip static /pdfs/* URLs that already returned 404/MissingPDF in Pass 1)
     const tryBufferFallback = async (lastErr: any) => {
-      for (const fallbackUrl of candidateUrls) {
+      const bufferCandidates = candidateUrls.filter(u => !failedStatic404Urls.has(u));
+      for (const fallbackUrl of bufferCandidates) {
         if (cancelled) return;
+        let timeoutId: number | null = null;
         try {
           fetchAbort = new AbortController();
+          timeoutId = window.setTimeout(() => fetchAbort?.abort(), 14000);
           const resp = await fetch(fallbackUrl, {
             signal: fetchAbort.signal,
             credentials: 'same-origin',
@@ -726,6 +733,8 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
         } catch (bufErr) {
           if (cancelled) return;
           console.warn(`[PdfCanvasViewer] buffer fallback failed (${fallbackUrl}):`, bufErr);
+        } finally {
+          if (timeoutId !== null) window.clearTimeout(timeoutId);
         }
       }
 
@@ -762,6 +771,10 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
         .then(doc => onDocLoaded(doc, activeUrl))
         .catch(err => {
           if (cancelled) return;
+          const errStr = `${err?.name || ''} ${err?.message || ''} ${err?.status || ''}`;
+          if (activeUrl.startsWith('/pdfs/') && /(?:MissingPDF|404|Unexpected server response)/i.test(errStr)) {
+            failedStatic404Urls.add(activeUrl);
+          }
           console.warn(
             `[PdfCanvasViewer] candidate ${idx + 1}/${candidateUrls.length} failed (${activeUrl}):`,
             err?.message || err
@@ -915,7 +928,8 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
           return;
         }
 
-        // Maintain bounded 3-page LRU cache of crisp clean bitmaps
+        // Maintain strict bounded LRU cache (1 clean bitmap on mobile, 2 on desktop)
+        const maxBitmapCache = isMobileViewport ? 1 : 2;
         pageRenderCacheRef.current.delete(safePage);
         pageRenderCacheRef.current.set(safePage, {
           renderKey,
@@ -926,7 +940,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
           dpr,
           viewportTransform: viewport.transform,
         });
-        while (pageRenderCacheRef.current.size > 3) {
+        while (pageRenderCacheRef.current.size > maxBitmapCache) {
           const oldestKey = pageRenderCacheRef.current.keys().next().value;
           if (oldestKey === undefined) break;
           const oldestVal = pageRenderCacheRef.current.get(oldestKey);
@@ -963,6 +977,16 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
 
       if ((hasQuery || hasOrdinances) && mySeq === renderSeqRef.current && pdfDocRef.current === doc) {
         try {
+          const putTextCache = (pgNum: number, val: { rawItems: any[]; styles: Record<string, any> }) => {
+            pageTextCacheRef.current.delete(pgNum);
+            pageTextCacheRef.current.set(pgNum, val);
+            while (pageTextCacheRef.current.size > 12) {
+              const oldestPg = pageTextCacheRef.current.keys().next().value;
+              if (oldestPg === undefined) break;
+              pageTextCacheRef.current.delete(oldestPg);
+            }
+          };
+
           let cachedText = pageTextCacheRef.current.get(safePage);
           if (!cachedText) {
             const textContent = await pdfPage.getTextContent();
@@ -974,7 +998,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
               rawItems: textContent.items as any[],
               styles: (textContent.styles || {}) as Record<string, any>,
             };
-            pageTextCacheRef.current.set(safePage, cachedText);
+            putTextCache(safePage, cachedText);
           }
           const { rawItems, styles } = cachedText;
           const { visualLines, devaCharCount, tocDotCount } = buildVisualLines(
@@ -1084,15 +1108,10 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
               const probeKey = `${pdfPath}::${highlightText}`;
               if (probedQueryRef.current !== probeKey) {
                 probedQueryRef.current = probeKey;
-                const offsets: number[] = [];
-                for (let d = 1; d <= 4; d++) {
-                  offsets.push(d, -d);
-                }
                 const minNonToc = safePage >= 6 ? 3 : 1;
-                for (const delta of offsets) {
-                  const candidate = safePage + delta;
-                  if (candidate < minNonToc || candidate > doc.numPages) continue;
-                  if (mySeq !== renderSeqRef.current || pdfDocRef.current !== doc) break;
+                const probeCandidatePage = async (candidate: number): Promise<number | null> => {
+                  if (candidate < minNonToc || candidate > doc.numPages) return null;
+                  if (mySeq !== renderSeqRef.current || pdfDocRef.current !== doc) return null;
                   let ptcData = pageTextCacheRef.current.get(candidate);
                   if (!ptcData) {
                     const probePage = await doc.getPage(candidate);
@@ -1102,7 +1121,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                         rawItems: ptc.items as any[],
                         styles: (ptc.styles || {}) as Record<string, any>,
                       };
-                      pageTextCacheRef.current.set(candidate, ptcData);
+                      putTextCache(candidate, ptcData);
                     } finally {
                       probePage.cleanup();
                     }
@@ -1114,10 +1133,21 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                     parsedQuery,
                     ptcData.styles
                   );
-                  if (pTocDots >= 4) continue;
+                  if (pTocDots >= 4) return null;
                   const matchedLine = pickBestHeaderLine(pVisual, parsedQuery);
-                  if (matchedLine && mySeq === renderSeqRef.current && pdfDocRef.current === doc) {
-                    onPageChangeRef.current?.(candidate);
+                  return matchedLine ? candidate : null;
+                };
+
+                const waves = [
+                  [safePage + 1, safePage - 1],
+                  [safePage + 2, safePage - 2],
+                ];
+                for (const pair of waves) {
+                  if (mySeq !== renderSeqRef.current || pdfDocRef.current !== doc) break;
+                  const hits = await Promise.all(pair.map(probeCandidatePage));
+                  const foundPage = hits.find((p): p is number => typeof p === 'number');
+                  if (foundPage !== undefined && mySeq === renderSeqRef.current && pdfDocRef.current === doc) {
+                    onPageChangeRef.current?.(foundPage);
                     break;
                   }
                 }

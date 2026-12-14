@@ -54,8 +54,14 @@ export const ROMAN_QUESTION_AND_LEGAL_MAP: Record<string, string> = {
   hun: 'हुन्',
   chha: 'छ',
   cha: 'छ',
+  xa: 'छ',
+  x: 'छ',
   chhan: 'छन्',
   chan: 'छन्',
+  xan: 'छन्',
+  chhaina: 'छैन',
+  chaina: 'छैन',
+  xaina: 'छैन',
   huncha: 'हुन्छ',
   hunchha: 'हुन्छ',
   hunxa: 'हुन्छ',
@@ -71,6 +77,7 @@ export const ROMAN_QUESTION_AND_LEGAL_MAP: Record<string, string> = {
   milcha: 'मिल्छ',
   milchha: 'मिल्छ',
   kun: 'कुन',
+  kunai: 'कुनै',
   kaha: 'कहाँ',
   kahan: 'कहाँ',
   kati: 'कति',
@@ -78,6 +85,34 @@ export const ROMAN_QUESTION_AND_LEGAL_MAP: Record<string, string> = {
   kasri: 'कसरी',
   kasle: 'कसले',
   kaslai: 'कसलाई',
+  yesto: 'यस्तो',
+  kasto: 'कस्तो',
+  dherai: 'धेरै',
+  sabai: 'सबै',
+  matra: 'मात्र',
+  maatra: 'मात्र',
+  vitra: 'भित्र',
+  bhitra: 'भित्र',
+  hernus: 'हेर्नुहोस्',
+  hernu: 'हेर्नुहोस्',
+  herau: 'हेरौँ',
+  bataunus: 'बताउनुहोस्',
+  bataunu: 'बताउनुहोस्',
+  bhannus: 'भन्नुहोस्',
+  sunaunus: 'सुनाउनुहोस्',
+  sunau: 'सुनाऊ',
+  kholnus: 'खोल्नुहोस्',
+  khojnus: 'खोज्नुहोस्',
+  byabastha: 'व्यवस्था',
+  byabasta: 'व्यवस्था',
+  bebastha: 'व्यवस्था',
+  bebasta: 'व्यवस्था',
+  vyabastha: 'व्यवस्था',
+  vyavastha: 'व्यवस्था',
+  byawastha: 'व्यवस्था',
+  byawasta: 'व्यवस्था',
+  prawadhan: 'प्रावधान',
+  prabadhan: 'प्रावधान',
   ko: 'को',
   ka: 'का',
   ki: 'की',
@@ -89,6 +124,7 @@ export const ROMAN_QUESTION_AND_LEGAL_MAP: Record<string, string> = {
   le: 'ले',
   ra: 'र',
   wa: 'वा',
+  ani: 'अनि',
   what: 'के',
   who: 'कसले',
   how: 'कसरी',
@@ -195,7 +231,11 @@ export const ROMAN_QUESTION_AND_LEGAL_MAP: Record<string, string> = {
   sambandhi: 'सम्बन्धी',
   sambandi: 'सम्बन्धी',
   sambidhan: 'संविधान',
+  sambidhaan: 'संविधान',
+  sabidhan: 'संविधान',
+  sabidhaan: 'संविधान',
   samvidhan: 'संविधान',
+  samwidhan: 'संविधान',
   constitution: 'संविधान',
   muluki: 'मुलुकी',
   aparadh: 'अपराध',
@@ -300,20 +340,65 @@ export const ROMAN_QUESTION_AND_LEGAL_MAP: Record<string, string> = {
   puna: 'पुनः',
 };
 
+const DYNAMIC_ROMAN_SYNONYMS = new Map<string, string>();
+let dynamicSynonymsHydrated = false;
+
+function hydrateDynamicSynonymsOnce(): void {
+  if (dynamicSynonymsHydrated) return;
+  dynamicSynonymsHydrated = true;
+  try {
+    if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') return;
+    const raw = window.localStorage.getItem('nepal_legal_learning_rules_v1');
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return;
+    for (const r of parsed) {
+      if (!r || !r.enabled || r.kind !== 'synonym') continue;
+      const rom = String(r.romanAlias || '').trim().toLowerCase();
+      const deva = String(r.devaTarget || '').trim();
+      if (rom && deva) DYNAMIC_ROMAN_SYNONYMS.set(rom, deva);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function syncDynamicRomanSynonyms(
+  pairs: Array<{ roman: string; deva: string }>
+): void {
+  DYNAMIC_ROMAN_SYNONYMS.clear();
+  for (const p of pairs) {
+    const rom = String(p?.roman || '').trim().toLowerCase();
+    const deva = String(p?.deva || '').trim();
+    if (rom && deva) DYNAMIC_ROMAN_SYNONYMS.set(rom, deva);
+  }
+  dynamicSynonymsHydrated = true;
+}
+
+export function resolveRomanWordWithLearned(lower: string): string | undefined {
+  hydrateDynamicSynonymsOnce();
+  return DYNAMIC_ROMAN_SYNONYMS.get(lower) || ROMAN_QUESTION_AND_LEGAL_MAP[lower];
+}
+
 export function transliterateRomanQuestionTokens(raw: string): string {
+  hydrateDynamicSynonymsOnce();
   return (raw || '')
     .split(/(\s+|[।,.;:!?()[\]{}/-]+)/)
     .map(part => {
       if (!/^[a-zA-Z]+$/.test(part)) return part;
       const lower = part.toLowerCase();
-      if (ROMAN_QUESTION_AND_LEGAL_MAP[lower]) {
-        return ROMAN_QUESTION_AND_LEGAL_MAP[lower];
+      const direct = DYNAMIC_ROMAN_SYNONYMS.get(lower) || ROMAN_QUESTION_AND_LEGAL_MAP[lower];
+      if (direct) {
+        return direct;
       }
       for (const suf of ['lai', 'bata', 'ko', 'ma', 'ka', 'ki', 'le']) {
         if (lower.length > suf.length + 2 && lower.endsWith(suf)) {
           const stem = lower.slice(0, -suf.length);
-          if (ROMAN_QUESTION_AND_LEGAL_MAP[stem]) {
-            return `${ROMAN_QUESTION_AND_LEGAL_MAP[stem]} ${ROMAN_QUESTION_AND_LEGAL_MAP[suf] || ''}`.trim();
+          const mappedStem = DYNAMIC_ROMAN_SYNONYMS.get(stem) || ROMAN_QUESTION_AND_LEGAL_MAP[stem];
+          if (mappedStem) {
+            const mappedSuf =
+              DYNAMIC_ROMAN_SYNONYMS.get(suf) || ROMAN_QUESTION_AND_LEGAL_MAP[suf] || '';
+            return `${mappedStem} ${mappedSuf}`.trim();
           }
         }
       }
@@ -423,7 +508,18 @@ const INTENT_AND_FILLER_TOKENS = new Set([
   'बताऊ',
   'बताउनुहोस्',
   'खोज',
+  'खोज्नुहोस्',
   'देखाऊ',
+  'हेर्नुहोस्',
+  'हेरौँ',
+  'छैन',
+  'कुनै',
+  'धेरै',
+  'सबै',
+  'मात्र',
+  'यस्तो',
+  'कस्तो',
+  'अनि',
   'प्रक्रिया',
   'वितरण',
   'बाँड्ने',

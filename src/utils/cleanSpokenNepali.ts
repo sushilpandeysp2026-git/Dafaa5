@@ -901,7 +901,11 @@ export interface ExtractedDefinitionClause {
  * one term's meaning never speaks unrelated terms.
  */
 export function extractDefinitionClauses(rawBlock: string): ExtractedDefinitionClause[] {
-  const blocks = String(rawBlock || '')
+  const raw = String(rawBlock || '');
+  if (!raw || (!raw.includes('भन्नाले') && !raw.includes('भनेको') && !raw.includes('अभिप्राय'))) {
+    return [];
+  }
+  const blocks = raw
     .split(/\r?\n+/)
     .map(b => b.replace(/\s+/g, ' ').trim())
     .filter(Boolean);

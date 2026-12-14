@@ -74,6 +74,7 @@ import {
   stopLocalNepaliSpeech,
   type LocalPortalAiSearchResult,
 } from '../utils/portalSmartSearch';
+import { SearchFeedbackControls } from './SearchFeedbackControls';
 
 interface FolderQuickSearchProps {
   isAdminOrOwner?: boolean;
@@ -308,16 +309,18 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
     `${folderName} भित्र मात्र खोज्नुहोस्...`;
   const quickExamples = FOLDER_QUICK_EXAMPLES[folderId] || ['5.', 'दफा ७', 'अनुसूची १'];
 
-  const rowDafaMap = useMemo(() => {
-    const m = new Map<LegalRow, StoredDafaSummaryRecord>();
-    if (!cachedDafaMap) return m;
-    const canonicalIdx = getCachedCanonicalDafaLookupIndex(cachedDafaMap);
-    for (const r of folderRows) {
-      const rec = findBestDafaRecordForRow(r, cachedDafaMap, canonicalIdx);
-      if (rec) m.set(r, rec);
-    }
-    return m;
-  }, [folderRows, cachedDafaMap]);
+  const canonicalDafaIdx = useMemo(
+    () => (cachedDafaMap ? getCachedCanonicalDafaLookupIndex(cachedDafaMap) : undefined),
+    [cachedDafaMap]
+  );
+
+  const rowDafaMap = useMemo(
+    () => ({
+      get: (r: LegalRow): StoredDafaSummaryRecord | undefined =>
+        cachedDafaMap ? findBestDafaRecordForRow(r, cachedDafaMap, canonicalDafaIdx) : undefined,
+    }),
+    [cachedDafaMap, canonicalDafaIdx]
+  );
 
   const pdfSummaryLookup = useMemo(
     () => buildPdfSummaryLookupByRow(cachedPdfSummaries),
@@ -1065,6 +1068,31 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
                 </div>
               ))}
             </div>
+
+            <SearchFeedbackControls
+              compact
+              source="folder"
+              query={submittedQuery}
+              scopeBadge={localAiResult.scope.scopeDecision.scopeBadge || `${folderId} फोल्डर मात्र`}
+              scopeTier={localAiResult.scope.scopeDecision.tier}
+              elapsedMs={localAiResult.elapsedMs}
+              spokenReply={localAiResult.spokenReply}
+              items={localAiResult.items.map(it => ({
+                pdfPath: it.pdfPath,
+                pdfName: it.pdfName,
+                cleanPdfTitle: it.cleanPdfTitle,
+                sectionCitation: it.sectionCitation,
+                sectionTitle: it.sectionTitle,
+                matchedUpdafaLabel: it.matchedUpdafaLabel,
+                conciseSummary: it.conciseSummary,
+                score: it.score,
+                hasDafaRec: Boolean(it.dafaRec),
+              }))}
+              documents={documents || []}
+              onRetryQuery={() => {
+                void runLocalFolderAiEngine(submittedQuery);
+              }}
+            />
           </div>
         )}
 
@@ -1341,9 +1369,27 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
           )}
 
           {effectiveTotalMatches === 0 && searchResult.pdfSummaryMatches.length === 0 ? (
-            <div className="rounded bg-slate-50 border border-slate-200 p-2.5 text-center text-[11px] text-slate-600">
-              “{submittedQuery}” सँग मिल्दो सामग्री यस फोल्डरमा फेला परेन।
-              {!useExternalInternet && ' बाह्य इन्टरनेटबाट पनि खोज्न "बाह्य इन्टरनेट" मा टिक लगाएर "खोज्नुहोस्" थिच्नुहोस्।'}
+            <div className="rounded bg-slate-50 border border-slate-200 p-2.5 space-y-2 text-center text-[11px] text-slate-600">
+              <div>
+                “{submittedQuery}” सँग मिल्दो सामग्री यस फोल्डरमा फेला परेन।
+                {!useExternalInternet && ' बाह्य इन्टरनेटबाट पनि खोज्न "बाह्य इन्टरनेट" मा टिक लगाएर "खोज्नुहोस्" थिच्नुहोस्।'}
+              </div>
+              {!localAiLoading && (!localAiResult || localAiResult.items.length === 0) && (
+                <div className="text-left">
+                  <SearchFeedbackControls
+                    compact
+                    source="folder"
+                    query={submittedQuery}
+                    scopeBadge={`${folderName || folderId} फोल्डर मात्र`}
+                    scopeTier={2}
+                    items={[]}
+                    documents={documents || []}
+                    onRetryQuery={() => {
+                      void runLocalFolderAiEngine(submittedQuery);
+                    }}
+                  />
+                </div>
+              )}
             </div>
           ) : effectiveTotalMatches > 0 ? (
             <div className="space-y-1.5 max-h-[260px] overflow-y-auto pr-1">

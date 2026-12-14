@@ -190,14 +190,13 @@ export const CompareView: React.FC<CompareViewProps> = ({
   } = useUserGeminiKeySession();
   const canUseGeminiAi = Boolean(isAdminOrOwner || hasPersonalKey);
 
-  const rowDafaMap = useMemo(() => {
-    const map = new Map<LegalRow, StoredDafaSummaryRecord>();
-    for (const row of allRows) {
-      const rec = findBestDafaRecordForRow(row, cachedDafaMap, canonicalDafaLookup);
-      if (rec) map.set(row, rec);
-    }
-    return map;
-  }, [allRows, cachedDafaMap, canonicalDafaLookup]);
+  const rowDafaMap = useMemo(
+    () => ({
+      get: (row: LegalRow): StoredDafaSummaryRecord | undefined =>
+        findBestDafaRecordForRow(row, cachedDafaMap, canonicalDafaLookup),
+    }),
+    [cachedDafaMap, canonicalDafaLookup]
+  );
 
   const getCleanDafaRecord = (row: LegalRow | null): StoredDafaSummaryRecord | undefined => {
     if (!row) return undefined;

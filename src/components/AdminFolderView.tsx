@@ -27,6 +27,7 @@ import {
   Book,
   Volume2,
   Square,
+  Activity,
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import type {
@@ -34,10 +35,13 @@ import type {
   DocumentSummary,
   ExternalAiModalTarget,
   GitHubRepoPdfDiffItem,
+  LegalRow,
   OfficialSourcesMonitorResponse,
   PdfSubmissionRecord,
   PdfSubmissionType,
   SabdakoshEntry,
+  StoredDafaSummaryRecord,
+  StoredPdfSummaryRecord,
 } from '../types';
 import { FontSizeScope } from '../context/FontSizeContext';
 import { FontSizeControls } from './FontSizeControls';
@@ -79,8 +83,10 @@ import {
 } from '../utils/pdfUploadValidation';
 import { filterUnsyncedGithubDiffs } from '../utils/githubSyncStorage';
 import { AdminSyncParityCard } from './AdminSyncParityCard';
+import { SearchQualityLabPanel } from './SearchQualityLabPanel';
+import { loadQaLogs, QA_UPDATED_EVENT } from '../utils/searchQualityEngine';
 
-export type AdminSubWindow = 'master-store' | 'new-version' | 'new-pdf';
+export type AdminSubWindow = 'master-store' | 'new-version' | 'new-pdf' | 'search-qa';
 
 interface FolderOption {
   id: string;
@@ -150,6 +156,9 @@ interface AdminFolderViewProps {
   scanningUpdafaInventory?: boolean;
   sabdakoshEntries?: SabdakoshEntry[];
   onRefreshSabdakosh?: (force?: boolean) => Promise<any>;
+  allRows?: LegalRow[];
+  cachedDafaMap?: Map<string, StoredDafaSummaryRecord>;
+  cachedPdfSummaries?: StoredPdfSummaryRecord[];
 }
 
 export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
@@ -209,6 +218,9 @@ export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
   scanningUpdafaInventory = false,
   sabdakoshEntries = [],
   onRefreshSabdakosh,
+  allRows = [],
+  cachedDafaMap,
+  cachedPdfSummaries = [],
 }) => {
   const [internalSubWindow, setInternalSubWindow] = useState<AdminSubWindow>('new-version');
   const subWindow = activeSubWindow || internalSubWindow;
@@ -216,6 +228,18 @@ export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
     setInternalSubWindow(next);
     onSubWindowChange?.(next);
   };
+  const [qaIssuesBadgeCount, setQaIssuesBadgeCount] = useState<number>(() =>
+    loadQaLogs().filter(l => l.status === 'weak' || l.status === 'failed' || l.userRating === 'bad').length
+  );
+  useEffect(() => {
+    const syncQaCount = () => {
+      setQaIssuesBadgeCount(
+        loadQaLogs().filter(l => l.status === 'weak' || l.status === 'failed' || l.userRating === 'bad').length
+      );
+    };
+    window.addEventListener(QA_UPDATED_EVENT, syncQaCount);
+    return () => window.removeEventListener(QA_UPDATED_EVENT, syncQaCount);
+  }, []);
   const [processingId, setProcessingId] = useState<string>('');
   const [statusMessage, setStatusMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(
     null
@@ -1131,8 +1155,8 @@ export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
 
       <div className="rounded-xl border border-amber-300/60 bg-slate-900 text-white p-3 shadow-sm">
 
-        {/* 3 Sub-Window Switchers Inside Admin Folder */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+        {/* 4 Sub-Window Switchers Inside Admin Folder */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
           <button
             type="button"
             onClick={() => setSubWindow('master-store')}
@@ -1211,6 +1235,35 @@ export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
             {pendingNewPdfs.length > 0 && (
               <span className="px-2 py-0.5 rounded-md bg-rose-600 text-white text-[11px] font-bold">
                 {toDevaDigits(pendingNewPdfs.length)}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setSubWindow('search-qa')}
+            className={`p-3 rounded-xl border text-left transition-all cursor-pointer flex items-center justify-between gap-2 ${
+              subWindow === 'search-qa'
+                ? 'bg-sky-500 text-slate-950 border-sky-300 shadow-sm'
+                : 'bg-slate-800/80 hover:bg-slate-800 text-slate-100 border-slate-700'
+            }`}
+          >
+            <div className="flex items-center gap-2.5">
+              <Activity className="w-5 h-5 shrink-0" />
+              <div>
+                <div className="font-bold text-xs sm:text-sm">खोज गुणस्तर Lab</div>
+                <div
+                  className={`text-[11px] ${
+                    subWindow === 'search-qa' ? 'text-slate-900/85' : 'text-slate-400'
+                  }`}
+                >
+                  स्वचालित जाँच र स्व-सुधार
+                </div>
+              </div>
+            </div>
+            {qaIssuesBadgeCount > 0 && (
+              <span className="px-2 py-0.5 rounded-md bg-rose-600 text-white text-[11px] font-bold">
+                {toDevaDigits(qaIssuesBadgeCount)}
               </span>
             )}
           </button>
@@ -2747,6 +2800,17 @@ export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
           'हाल कुनै “नयाँ थप PDF” स्वीकृतिका लागि प्रतीक्षारत छैन।',
           'emerald'
         )}
+
+      {/* Sub-Window 4: खोज गुणस्तर तथा स्व-सुधार प्रयोगशाला */}
+      {subWindow === 'search-qa' && (
+        <SearchQualityLabPanel
+          allRows={allRows}
+          documents={documents}
+          cachedDafaMap={cachedDafaMap || new Map()}
+          cachedPdfSummaries={cachedPdfSummaries}
+          onOpenPdf={onOpenApprovedPdf}
+        />
+      )}
     </FontSizeScope>
   );
 };

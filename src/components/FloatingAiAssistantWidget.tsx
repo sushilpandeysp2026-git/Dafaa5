@@ -65,6 +65,8 @@ import {
   recordVoiceInteraction,
 } from '../utils/voiceMemory';
 import { loadFolderPdfRegistry } from '../utils/nepaliPhoneticMatch';
+import { hydrateSharedLearningRules } from '../services/searchQaSyncService';
+import { SearchFeedbackControls } from './SearchFeedbackControls';
 
 export interface MatchedVoiceDocRef {
   pdfPath: string;
@@ -197,36 +199,54 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
 
   useEffect(() => {
     let cancelled = false;
-    void loadFolderPdfRegistry();
-    void safeFetchJson('/data/pdf_voice_index.json')
-      .then(res => {
-        if (cancelled || !res.ok || !Array.isArray(res.data?.folders)) return;
-        const extraDocs: DocumentSummary[] = [];
-        for (const folder of res.data.folders) {
-          for (const pdf of folder?.pdfs || []) {
-            if (!pdf?.path || !pdf?.filename) continue;
-            extraDocs.push({
-              path: pdf.path,
-              filename: pdf.filename,
-              folderId: pdf.folderId || folder.folderId || '',
-              folderName: pdf.folderName || folder.folderName || '',
-              subfolderId: pdf.subfolderId || '',
-              subfolderName: pdf.subfolderName || '',
-              category: pdf.folderName || folder.folderName || '',
-              size: 0,
-              totalSections: 0,
-              totalSchedules: 0,
-              totalRows: 0,
-            });
+    let idleHandle: number | null = null;
+    let timerHandle: number | null = null;
+
+    const loadAuxVoiceRegistries = () => {
+      if (cancelled) return;
+      void hydrateSharedLearningRules();
+      void loadFolderPdfRegistry();
+      void safeFetchJson('/data/pdf_voice_index.json')
+        .then(res => {
+          if (cancelled || !res.ok || !Array.isArray(res.data?.folders)) return;
+          const extraDocs: DocumentSummary[] = [];
+          for (const folder of res.data.folders) {
+            for (const pdf of folder?.pdfs || []) {
+              if (!pdf?.path || !pdf?.filename) continue;
+              extraDocs.push({
+                path: pdf.path,
+                filename: pdf.filename,
+                folderId: pdf.folderId || folder.folderId || '',
+                folderName: pdf.folderName || folder.folderName || '',
+                subfolderId: pdf.subfolderId || '',
+                subfolderName: pdf.subfolderName || '',
+                category: pdf.folderName || folder.folderName || '',
+                size: 0,
+                totalSections: 0,
+                totalSchedules: 0,
+                totalRows: 0,
+              });
+            }
           }
-        }
-        if (!cancelled && extraDocs.length > 0) {
-          setVoiceIndexDocs(extraDocs);
-        }
-      })
-      .catch(() => undefined);
+          if (!cancelled && extraDocs.length > 0) {
+            setVoiceIndexDocs(extraDocs);
+          }
+        })
+        .catch(() => undefined);
+    };
+
+    const ric = (window as Window & { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number }).requestIdleCallback;
+    const cic = (window as Window & { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback;
+    if (typeof ric === 'function') {
+      idleHandle = ric(loadAuxVoiceRegistries, { timeout: 1400 });
+    } else {
+      timerHandle = window.setTimeout(loadAuxVoiceRegistries, 650);
+    }
+
     return () => {
       cancelled = true;
+      if (idleHandle !== null && typeof cic === 'function') cic(idleHandle);
+      if (timerHandle !== null) window.clearTimeout(timerHandle);
     };
   }, []);
 
@@ -256,6 +276,11 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
   const [lastReply, setLastReply] = useState<string>('');
   const [lastSearchScope, setLastSearchScope] = useState<string>('');
   const [lastMatchedDocs, setLastMatchedDocs] = useState<MatchedVoiceDocRef[]>([]);
+  const [lastPayloadMeta, setLastPayloadMeta] = useState<{
+    scopeTier?: number;
+    actionType?: string;
+    elapsedMs?: number;
+  }>({});
   const [lastReplyLang, setLastReplyLang] = useState<'ne' | 'en'>('ne');
   const [lastAudioBase64, setLastAudioBase64] = useState<string>('');
   const [autoplayBlocked, setAutoplayBlocked] = useState<boolean>(false);
@@ -544,8 +569,9 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
           if (isCancelled()) {
             return { ok: false, status: 0, data: null };
           }
+          const reqStarted = Date.now();
           const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-          const timer = ctrl ? window.setTimeout(() => ctrl.abort(), 11000) : null;
+          const timer = ctrl ? window.setTimeout(() => ctrl.abort(), 4800) : null;
           try {
             const res = await fetch('/api/free-tts', {
               method: 'POST',
@@ -571,12 +597,17 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
               setCachedClientTtsAudio(cKey, String(parsed.audioBase64));
               return { ok: true, status: res.status, data: parsed };
             }
-            if (attempt === 0 && !isCancelled()) {
+            if (attempt === 0 && !isCancelled() && Date.now() - reqStarted < 1800) {
               continue;
             }
             return { ok: false, status: res.status, data: parsed };
           } catch {
-            if (attempt === 0 && !isCancelled() && !(typeof navigator !== 'undefined' && navigator.onLine === false)) {
+            if (
+              attempt === 0 &&
+              !isCancelled() &&
+              Date.now() - reqStarted < 1800 &&
+              !(typeof navigator !== 'undefined' && navigator.onLine === false)
+            ) {
               continue;
             }
             return { ok: false, status: 0, data: null };
@@ -664,7 +695,7 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
   );
 
   const handleLocalTranscriptCommand = useCallback(
-    async (transcriptText: string, noticeBanner?: string) => {
+    async (transcriptText: string, noticeBanner?: string, forceRetry = false) => {
       const cleanTranscript = String(transcriptText || '').trim();
       if (!cleanTranscript) {
         setVoiceError('कुनै शब्द सुनिएन। कृपया स्पष्ट बोल्नुहोस् वा तल टाइप गर्नुहोस्।');
@@ -675,6 +706,7 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
 
       const now = Date.now();
       if (
+        !forceRetry &&
         recentCommandRef.current.text === cleanTranscript &&
         now - recentCommandRef.current.ts < 1400
       ) {
@@ -688,6 +720,7 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
       setLastTranscript(cleanTranscript);
       setVoiceStage('पोर्टल डेटाबेसमा खोज्दैछ...');
 
+      const cmdStartedAt = Date.now();
       try {
         const baseCtx = getActiveContext ? getActiveContext(cleanTranscript) : {};
         const ctx = { ...baseCtx, lastMatchedDocs: lastMatchedDocsRef.current };
@@ -712,6 +745,11 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
         lastMatchedDocsRef.current = nextDocs;
         setLastMatchedDocs(nextDocs);
         setLastSearchScope(payload.searchScopeLabel || '');
+        setLastPayloadMeta({
+          scopeTier: payload.searchScopeTier,
+          actionType: payload.action,
+          elapsedMs: Date.now() - cmdStartedAt,
+        });
 
         setLastReply(replyToShow);
         setLastReplyLang(replyLang);
@@ -731,8 +769,11 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
           onExecuteVoiceAction(payload);
         }
 
+        // Answer is ready on screen immediately — release processing spinner without waiting for TTS playback
+        setIsProcessing(false);
+
         if (replyToSpeak && voiceReplyEnabled) {
-          await speakReplyOutLoud(replyToSpeak, replyLang, undefined, payload.matchedPdfName);
+          void speakReplyOutLoud(replyToSpeak, replyLang, undefined, payload.matchedPdfName);
         } else {
           setVoiceStage('');
         }
@@ -797,13 +838,13 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
     setIsListening(true);
     setVoiceStage(
       preferredLang === 'en'
-        ? 'Listening continuously (4.5s pause or Send -> answers)...'
-        : 'निरन्तर सुन्दैछ — पूरा प्रश्न बोल्नुहोस् (४.५ सेकेन्ड रोकिँदा वा Send थिच्दा उत्तर बज्नेछ)...'
+        ? 'Listening continuously (2.4s pause or Send -> answers)...'
+        : 'निरन्तर सुन्दैछ — प्रश्न बोल्नुहोस् (२.४ सेकेन्ड रोकिँदा वा Send थिच्दा उत्तर बज्नेछ)...'
     );
 
     speechSessionRef.current = startBrowserSpeechRecognition({
       preferredLang,
-      silenceHoldMs: 4500,
+      silenceHoldMs: 2400,
       maxDurationMs: 60000,
       onStart: () => {
         markMicPermissionGranted();
@@ -1327,6 +1368,30 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
                   ))}
                 </div>
               )}
+              {lastTranscript && (
+                <SearchFeedbackControls
+                  variant="dark"
+                  compact
+                  source="voice"
+                  query={lastTranscript}
+                  scopeBadge={lastSearchScope || 'सबै PDF'}
+                  scopeTier={lastPayloadMeta.scopeTier}
+                  actionType={lastPayloadMeta.actionType}
+                  elapsedMs={lastPayloadMeta.elapsedMs}
+                  spokenReply={lastReply}
+                  items={lastMatchedDocs.map(docItem => ({
+                    pdfPath: docItem.pdfPath,
+                    pdfName: docItem.pdfName,
+                    cleanPdfTitle: docItem.cleanTitle,
+                    sectionCitation: docItem.sectionSummaryLabel,
+                    conciseSummary: docItem.fullSpokenText || lastReply,
+                    hasDafaRec: Boolean(docItem.fullSpokenText),
+                  }))}
+                  documents={effectiveVoiceDocuments}
+                  onRetryQuery={() => void handleLocalTranscriptCommand(lastTranscript, undefined, true)}
+                />
+              )}
+
               <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-indigo-500/20">
                 <div className="flex items-center gap-1.5">
                   {isSpeaking ? (

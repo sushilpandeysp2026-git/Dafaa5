@@ -42,7 +42,8 @@ export function expandPdfPathAliases(pdfPath: string): string[] {
   if (!clean) return [];
   const withPdfs = clean.startsWith('pdfs/') ? clean : `pdfs/${clean}`;
 
-  const rawSet = new Set<string>([clean, withPdfs]);
+  const rawSet = new Set<string>([withPdfs]);
+  if (clean !== withPdfs) rawSet.add(clean);
 
   if (clean.includes('१२.८.')) {
     rawSet.add(
@@ -59,34 +60,36 @@ export function expandPdfPathAliases(pdfPath: string): string[] {
     rawSet.add(
       'pdfs/४. नियमावली/भूमि सम्बन्धी (एक्काइसौ संसोधन) नियमहरु २०२१, २०८३-०२-११.pdf.pdf'
     );
-    rawSet.add(
-      'pdfs/११. जोड्नु पर्ने कानुन/११.१. भुमि आयोग हाल/भूमि सम्बन्धी (एक्काइसौ संसोधन) नियमहरु २०२१, २०८३-०२-११.pdf.pdf'
-    );
   }
 
   for (const p of Array.from(rawSet)) {
-    // Bidirectional Folder 1 name normalization
-    rawSet.add(
-      p.replace(
-        /^pdfs\/१\.\s*नेपालको संबिधान र मुलुकी ऐन\//,
-        'pdfs/१. संबिधान र मुलुकी संहिता/'
-      )
-    );
-    rawSet.add(
-      p.replace(
-        /^pdfs\/१\.\s*संबिधान र मुलुकी संहिता\//,
-        'pdfs/१. नेपालको संबिधान र मुलुकी ऐन/'
-      )
-    );
+    if (/^pdfs\/१\.\s*नेपालको संबिधान र मुलुकी ऐन\//.test(p)) {
+      rawSet.add(
+        p.replace(
+          /^pdfs\/१\.\s*नेपालको संबिधान र मुलुकी ऐन\//,
+          'pdfs/१. संबिधान र मुलुकी संहिता/'
+        )
+      );
+    } else if (/^pdfs\/१\.\s*संबिधान र मुलुकी संहिता\//.test(p)) {
+      rawSet.add(
+        p.replace(
+          /^pdfs\/१\.\s*संबिधान र मुलुकी संहिता\//,
+          'pdfs/१. नेपालको संबिधान र मुलुकी ऐन/'
+        )
+      );
+    }
   }
 
   for (const p of Array.from(rawSet)) {
-    rawSet.add(p.replace(/अनसुूची-१\.pdf$/, 'अनुसूची-१.pdf'));
-    rawSet.add(p.replace(/अनुसूची-१\.pdf$/, 'अनसुूची-१.pdf'));
-    rawSet.add(p.replace(/^(pdfs\/१२\.[^/]+\/१२\.५\.)\s+/, '$1  '));
-    rawSet.add(p.replace(/^(pdfs\/१२\.[^/]+\/१२\.५\.)\s{2,}/, '$1 '));
-    rawSet.add(p.replace(/\s+\.pdf$/i, '.pdf'));
-    rawSet.add(p.replace(/\.pdf$/i, ' .pdf'));
+    if (p.includes('अनसुूची-१')) rawSet.add(p.replace(/अनसुूची-१\.pdf$/, 'अनुसूची-१.pdf'));
+    if (p.includes('अनुसूची-१')) rawSet.add(p.replace(/अनुसूची-१\.pdf$/, 'अनसुूची-१.pdf'));
+    if (/^pdfs\/१२\.[^/]+\/१२\.५\.\s/.test(p)) {
+      rawSet.add(p.replace(/^(pdfs\/१२\.[^/]+\/१२\.५\.)\s+/, '$1  '));
+      rawSet.add(p.replace(/^(pdfs\/१२\.[^/]+\/१२\.५\.)\s{2,}/, '$1 '));
+    }
+    if (/\s+\.pdf$/i.test(p)) {
+      rawSet.add(p.replace(/\s+\.pdf$/i, '.pdf'));
+    }
   }
 
   return Array.from(rawSet).filter(Boolean);
@@ -94,9 +97,9 @@ export function expandPdfPathAliases(pdfPath: string): string[] {
 
 /**
  * Robust candidate URLs in priority order for loading PDF documents:
- * 1. Direct static assets on Vercel Edge CDN / Vite (/pdfs/...) using canonical + disk alias paths (0ms cold start, native HTTP 206 Range)
- * 2. Express / Vercel API streaming proxy (/api/pdf-proxy?path=...) - resolves Sangalo slicing, dynamic GitHub-synced PDFs & edge cases
- * 3. Remote GitHub Raw URLs with CORS enabled (*)
+ * 1. Direct static assets on Vercel Edge CDN / Vite (/pdfs/...) using canonical disk alias + exact path (native HTTP 206 Range)
+ * 2. Express / Vercel API streaming proxy (/api/pdf-proxy?path=...) - resolves Sangalo slicing & dynamic GitHub-synced PDFs
+ * 3. Remote GitHub Raw URLs (top 2 unique canonical aliases) with CORS enabled (*)
  */
 export function getPdfCandidateUrls(pdfPath: string): string[] {
   if (!pdfPath) return [];
@@ -115,8 +118,6 @@ export function getPdfCandidateUrls(pdfPath: string): string[] {
   }
 
   const aliases = expandPdfPathAliases(rel);
-
-  // 1. Direct static assets FIRST (prioritize corrected disk aliases first, then exact rel)
   const sortedAliases = [...aliases].sort((a, b) => {
     const aDiskLikely =
       a.includes('१. संबिधान र मुलुकी संहिता/') ||
@@ -130,16 +131,17 @@ export function getPdfCandidateUrls(pdfPath: string): string[] {
     return 0;
   });
 
-  for (const alias of sortedAliases) {
+  // 1. Top unique static URLs first
+  for (const alias of sortedAliases.slice(0, 3)) {
     const staticUrl = toStaticPdfUrl(alias);
     if (staticUrl) candidates.push(staticUrl);
   }
 
-  // 2. Express / Vercel API proxy fallback (handles custom/GitHub-synced PDFs not yet in static /public)
+  // 2. Express / Vercel API proxy fallback (handles dynamic/GitHub-synced PDFs & disk aliases)
   candidates.push(proxyUrl);
 
-  // 3. Remote GitHub Raw URLs (CORS *) as final resilient fallback
-  for (const alias of sortedAliases) {
+  // 3. Remote GitHub Raw URLs (top 2 unique canonical aliases)
+  for (const alias of sortedAliases.slice(0, 2)) {
     const githubRaw = toGitHubRawUrl(alias);
     if (githubRaw) candidates.push(githubRaw);
   }

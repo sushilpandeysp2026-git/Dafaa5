@@ -2,9 +2,15 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import {
+  deleteSearchLearningRuleFromTursoAndGitHub,
   ensureTursoSchema,
   getOwnerConfig,
   isTursoConfigured,
+  readSearchLearningRulesFromTurso,
+  readSearchQaLogsFromTurso,
+  recordSearchQaLogToTurso,
+  syncSearchLearningRulesToGitHub,
+  upsertSearchLearningRuleToTursoAndGitHub,
   verifyFirebaseTokenAndResolveRole,
 } from '../src/services/tursoGitHubStore.js';
 
@@ -37,6 +43,153 @@ function stripQuotes(v: unknown): string {
 export default async function handler(req: any, res: any) {
   res.setHeader('Cache-Control', 'no-store');
   const method = String(req?.method || 'GET').toUpperCase();
+
+  // Public shared active learning rules read (safe, non-PII)
+  if (method === 'GET' && String(req?.query?.mode || '').trim() === 'qa-rules') {
+    try {
+      const data = await readSearchLearningRulesFromTurso();
+      return res.status(200).json({
+        success: true,
+        tursoConfigured: data.tursoConfigured,
+        totalRules: data.rules.length,
+        rules: data.rules,
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'सुधार नियम लोड गर्न सकिएन।',
+      });
+    }
+  }
+
+  // Admin QA logs + rules dashboard read
+  if (method === 'GET' && String(req?.query?.mode || '').trim() === 'qa-admin') {
+    let verified;
+    try {
+      verified = await verifyFirebaseTokenAndResolveRole(req?.headers?.authorization);
+    } catch (err: any) {
+      return res.status(401).json({
+        success: false,
+        error: err?.message || 'प्रमाणीकरण आवश्यक छ।',
+      });
+    }
+    if (!verified.isAdminOrOwner) {
+      return res.status(403).json({
+        success: false,
+        error: 'Search Quality Lab पहुँच अनुमति Owner वा Admin लाई मात्र छ।',
+      });
+    }
+    try {
+      const [rulesRes, logs] = await Promise.all([
+        readSearchLearningRulesFromTurso(),
+        readSearchQaLogsFromTurso(250),
+      ]);
+      return res.status(200).json({
+        success: true,
+        tursoConfigured: rulesRes.tursoConfigured,
+        rules: rulesRes.rules,
+        logs,
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'QA विवरण लोड गर्न सकिएन।',
+      });
+    }
+  }
+
+  // POST endpoints for logging search quality, user feedback, and Admin learning rule CRUD
+  if (method === 'POST') {
+    const body = (req?.body && typeof req.body === 'object' ? req.body : {}) as Record<string, any>;
+    const action = String(body.action || '').trim();
+
+    if (action === 'log-qa' || action === 'submit-feedback') {
+      try {
+        const logEntry = body.log || body.entry;
+        const saved = await recordSearchQaLogToTurso(logEntry || {});
+        let promotedCount = 0;
+
+        // Only verified Admin/Owner may auto-promote shared learning rules directly to Turso + GitHub
+        if (
+          Array.isArray(body.promoteRules) &&
+          body.promoteRules.length > 0 &&
+          req?.headers?.authorization
+        ) {
+          try {
+            const verified = await verifyFirebaseTokenAndResolveRole(req.headers.authorization);
+            if (verified.isAdminOrOwner) {
+              for (let i = 0; i < body.promoteRules.length; i++) {
+                const isLast = i === body.promoteRules.length - 1;
+                const upRes = await upsertSearchLearningRuleToTursoAndGitHub(body.promoteRules[i], {
+                  skipGitHubSync: !isLast,
+                });
+                if (upRes.rule) promotedCount++;
+              }
+            }
+          } catch {
+            // Non-admin feedback still safely saves the QA log locally & in Turso for Admin review
+          }
+        }
+
+        return res.status(200).json({
+          success: true,
+          saved: saved.saved,
+          id: saved.id,
+          promotedCount,
+        });
+      } catch (err: any) {
+        return res.status(400).json({
+          success: false,
+          error: err?.message || 'प्रतिक्रिया सुरक्षित गर्न सकिएन।',
+        });
+      }
+    }
+
+    if (
+      action === 'upsert-rule' ||
+      action === 'delete-rule' ||
+      action === 'sync-rules-github'
+    ) {
+      let verified;
+      try {
+        verified = await verifyFirebaseTokenAndResolveRole(req?.headers?.authorization);
+      } catch (err: any) {
+        return res.status(401).json({
+          success: false,
+          error: err?.message || 'प्रमाणीकरण आवश्यक छ।',
+        });
+      }
+      if (!verified.isAdminOrOwner) {
+        return res.status(403).json({
+          success: false,
+          error: 'सुधार नियम परिमार्जन गर्ने अनुमति Owner वा Admin लाई मात्र छ।',
+        });
+      }
+
+      try {
+        if (action === 'upsert-rule') {
+          const result = await upsertSearchLearningRuleToTursoAndGitHub(body.rule || {});
+          return res.status(200).json({ success: true, ...result });
+        }
+        if (action === 'delete-rule') {
+          const result = await deleteSearchLearningRuleFromTursoAndGitHub(String(body.ruleId || ''));
+          return res.status(200).json({ success: true, ...result });
+        }
+        const githubSync = await syncSearchLearningRulesToGitHub(
+          body.commitMessage ? String(body.commitMessage) : undefined
+        );
+        return res.status(200).json({ success: true, githubSync });
+      } catch (err: any) {
+        return res.status(500).json({
+          success: false,
+          error: err?.message || 'सुधार नियम प्रक्रिया असफल भयो।',
+        });
+      }
+    }
+
+    return res.status(400).json({ success: false, error: 'अमान्य action।' });
+  }
+
   if (method !== 'GET') {
     return res.status(405).json({ success: false, error: 'Method Not Allowed' });
   }

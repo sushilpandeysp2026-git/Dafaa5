@@ -273,15 +273,18 @@ export const LegalReportAndAnalyzerModal: React.FC<LegalReportAndAnalyzerModalPr
     }
   }, [isOpen]);
 
-  const rowDafaMap = useMemo(() => {
-    const m = new Map<LegalRow, StoredDafaSummaryRecord>();
-    const canonicalIdx = getCachedCanonicalDafaLookupIndex(cachedDafaMap);
-    for (const r of allRows) {
-      const rec = findBestDafaRecordForRow(r, cachedDafaMap, canonicalIdx);
-      if (rec) m.set(r, rec);
-    }
-    return m;
-  }, [allRows, cachedDafaMap]);
+  const canonicalDafaIdx = useMemo(
+    () => getCachedCanonicalDafaLookupIndex(cachedDafaMap),
+    [cachedDafaMap]
+  );
+
+  const rowDafaMap = useMemo(
+    () => ({
+      get: (r: LegalRow): StoredDafaSummaryRecord | undefined =>
+        findBestDafaRecordForRow(r, cachedDafaMap, canonicalDafaIdx),
+    }),
+    [cachedDafaMap, canonicalDafaIdx]
+  );
 
   const buildPortalCandidates = (searchText: string, maxItems = 12) => {
     const q = searchText.trim();

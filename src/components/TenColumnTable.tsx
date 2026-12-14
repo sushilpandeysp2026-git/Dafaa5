@@ -238,17 +238,18 @@ export const TenColumnTable: React.FC<TenColumnTableProps> = ({
     return rows.some(r => r.pdf_name === docFilter);
   }, [rows, docFilter]);
 
-  // Precompute row -> cachedDafaRecord map once per rows/cachedDafaMap update
-  const rowDafaMap = useMemo(() => {
-    const m = new Map<LegalRow, StoredDafaSummaryRecord>();
-    if (!cachedDafaMap) return m;
-    const canonicalIdx = getCachedCanonicalDafaLookupIndex(cachedDafaMap);
-    for (const r of rows) {
-      const rec = findBestDafaRecordForRow(r, cachedDafaMap, canonicalIdx);
-      if (rec) m.set(r, rec);
-    }
-    return m;
-  }, [rows, cachedDafaMap]);
+  const canonicalDafaIdx = useMemo(
+    () => (cachedDafaMap ? getCachedCanonicalDafaLookupIndex(cachedDafaMap) : undefined),
+    [cachedDafaMap]
+  );
+
+  const rowDafaMap = useMemo(
+    () => ({
+      get: (r: LegalRow): StoredDafaSummaryRecord | undefined =>
+        cachedDafaMap ? findBestDafaRecordForRow(r, cachedDafaMap, canonicalDafaIdx) : undefined,
+    }),
+    [cachedDafaMap, canonicalDafaIdx]
+  );
 
   // Precompute per-folder row counts for top pills instead of scanning 5,400+ rows per pill per render
   const folderRowCounts = useMemo(() => {

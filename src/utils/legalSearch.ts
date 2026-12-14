@@ -1599,6 +1599,8 @@ export interface PreparedLegalQuery {
   foldedDocHints: string[];
   foldedTopics: string[];
   requiredWordTokens: PreparedTokenEntry[];
+  uniqueRequiredWordTokens?: PreparedTokenEntry[];
+  docHintTokenSet?: Set<string>;
   allContentTokens: Array<{
     tok: string;
     folded: string;
@@ -1647,12 +1649,15 @@ export function prepareLegalQuery(rawQuery: string): PreparedLegalQuery {
   };
 
   const allContentRaw = [...parsed.docHintTokens, ...parsed.topicTokens];
+  const requiredEntries = reqWords.map(toEntry);
   return {
     parsed,
     kindHintNorm,
     foldedDocHints: parsed.docHintTokens.map(foldNepaliPhoneticDeva),
     foldedTopics: parsed.topicTokens.map(foldNepaliPhoneticDeva),
-    requiredWordTokens: reqWords.map(toEntry),
+    requiredWordTokens: requiredEntries,
+    uniqueRequiredWordTokens: deduplicateRequiredEntries(requiredEntries),
+    docHintTokenSet: new Set(parsed.docHintTokens),
     allContentTokens: allContentRaw.map(tok => {
       const e = toEntry(tok);
       return {
@@ -1698,6 +1703,7 @@ export function buildDevanagariPhoneticFallbackQuery(
   return {
     ...prepared,
     requiredWordTokens: fallbackEntries,
+    uniqueRequiredWordTokens: deduplicateRequiredEntries(fallbackEntries),
   };
 }
 
@@ -2076,30 +2082,30 @@ function deduplicateRequiredEntries(entries: PreparedTokenEntry[]): PreparedToke
   return out;
 }
 
+const EMPTY_LEGAL_ROW_MATCH_META: LegalRowMatchMeta = {
+  matchedKeywordCount: 0,
+  rowMatchedKeywordCount: 0,
+  totalKeywordCount: 0,
+  matchedIn: {
+    title: false,
+    dafaSummary: false,
+    updafaSummary: false,
+    pdfTitle: false,
+    pdfSummary: false,
+  },
+  usedSynonym: false,
+};
+
 export function evaluatePreparedLegalRow(
   row: LegalRow,
   prepared: PreparedLegalQuery,
   dafaSummary?: StoredDafaSummaryRecord | string | null,
   options?: MatchLegalRowOptions
 ): { matched: boolean; score: number; matchMeta: LegalRowMatchMeta } {
-  const emptyMeta: LegalRowMatchMeta = {
-    matchedKeywordCount: 0,
-    rowMatchedKeywordCount: 0,
-    totalKeywordCount: 0,
-    matchedIn: {
-      title: false,
-      dafaSummary: false,
-      updafaSummary: false,
-      pdfTitle: false,
-      pdfSummary: false,
-    },
-    usedSynonym: false,
-  };
-
   const { parsed, kindHintNorm, foldedDocHints, requiredWordTokens, allContentTokens, fullPhrase } =
     prepared;
   if (parsed.meaningfulTokens.length === 0) {
-    return { matched: true, score: 0, matchMeta: emptyMeta };
+    return { matched: true, score: 0, matchMeta: EMPTY_LEGAL_ROW_MATCH_META };
   }
 
   const pdfRec = options?.pdfSummary ?? options?.getPdfSummary?.(row) ?? null;
@@ -2112,7 +2118,7 @@ export function evaluatePreparedLegalRow(
       (tok, idx) => rIdx.docNorm.includes(tok) || rIdx.foldedDoc.includes(foldedDocHints[idx])
     );
     if (!matchesDoc) {
-      return { matched: false, score: 0, matchMeta: emptyMeta };
+      return { matched: false, score: 0, matchMeta: EMPTY_LEGAL_ROW_MATCH_META };
     }
   }
 
@@ -2125,23 +2131,23 @@ export function evaluatePreparedLegalRow(
 
     if (parsed.kindHint === 'अनुसूची') {
       if (!matchesAnuNum && !matchesCrossAnuRef && !(rIdx.isRowAnusuchi && rIdx.secIdNum === targetNum)) {
-        return { matched: false, score: 0, matchMeta: emptyMeta };
+        return { matched: false, score: 0, matchMeta: EMPTY_LEGAL_ROW_MATCH_META };
       }
       matchedNumberCount = 1;
     } else if (parsed.kindHint) {
-      if (rIdx.isRowAnusuchi) return { matched: false, score: 0, matchMeta: emptyMeta };
+      if (rIdx.isRowAnusuchi) return { matched: false, score: 0, matchMeta: EMPTY_LEGAL_ROW_MATCH_META };
       const typeMatches = rIdx.typeNorm
         ? rIdx.typeNorm === kindHintNorm
         : rIdx.baseHaystackNorm.includes(kindHintNorm) ||
           (combinedSummaryNorm !== '' && combinedSummaryNorm.includes(kindHintNorm));
       if (!matchesSecNum || !typeMatches) {
-        return { matched: false, score: 0, matchMeta: emptyMeta };
+        return { matched: false, score: 0, matchMeta: EMPTY_LEGAL_ROW_MATCH_META };
       }
       matchedNumberCount = 1;
     } else if (parsed.hasDottedSectionSyntax) {
       const allowAnu = Boolean(options?.allowAnusuchiOnDottedNumber) && matchesAnuNum;
       if (!matchesSecNum && !allowAnu) {
-        return { matched: false, score: 0, matchMeta: emptyMeta };
+        return { matched: false, score: 0, matchMeta: EMPTY_LEGAL_ROW_MATCH_META };
       }
       matchedNumberCount = 1;
     } else {
@@ -2159,7 +2165,7 @@ export function evaluatePreparedLegalRow(
         ) {
           matchedNumberCount = 1;
         } else {
-          return { matched: false, score: 0, matchMeta: emptyMeta };
+          return { matched: false, score: 0, matchMeta: EMPTY_LEGAL_ROW_MATCH_META };
         }
       } else {
         matchedNumberCount = 1;
@@ -2193,16 +2199,17 @@ export function evaluatePreparedLegalRow(
       matched: kindOk,
       score: kindOk ? 200 : 0,
       matchMeta: {
-        ...emptyMeta,
+        ...EMPTY_LEGAL_ROW_MATCH_META,
         matchedKeywordCount: kindOk ? 1 : 0,
         rowMatchedKeywordCount: kindOk ? 1 : 0,
         totalKeywordCount: 1,
-        matchedIn: { ...emptyMeta.matchedIn, title: kindOk },
+        matchedIn: { ...EMPTY_LEGAL_ROW_MATCH_META.matchedIn, title: kindOk },
       },
     };
   }
 
-  const uniqueWordEntries = deduplicateRequiredEntries(requiredWordTokens);
+  const uniqueWordEntries =
+    prepared.uniqueRequiredWordTokens ?? deduplicateRequiredEntries(requiredWordTokens);
   const wordCount = uniqueWordEntries.length;
 
   let matchedWordCount = 0;
@@ -2222,7 +2229,7 @@ export function evaluatePreparedLegalRow(
   };
 
   let zoneScore = 0;
-  const docHintSet = new Set(parsed.docHintTokens);
+  const docHintSet = prepared.docHintTokenSet ?? new Set(parsed.docHintTokens);
 
   for (let i = 0; i < wordCount; i++) {
     const entry = uniqueWordEntries[i];
@@ -2303,12 +2310,12 @@ export function evaluatePreparedLegalRow(
   // Require at least 1 word match if words exist
   if (wordCount > 0) {
     if (rowMatchedWordCount === 0) {
-      return { matched: false, score: 0, matchMeta: emptyMeta };
+      return { matched: false, score: 0, matchMeta: EMPTY_LEGAL_ROW_MATCH_META };
     }
     // Strict all-words check when query is a single word or an explicit doc+number lookup
     if (wordCount === 1 || (parsed.docHintTokens.length > 0 && parsed.numberTokens.length > 0)) {
       if (matchedWordCount < wordCount) {
-        return { matched: false, score: 0, matchMeta: emptyMeta };
+        return { matched: false, score: 0, matchMeta: EMPTY_LEGAL_ROW_MATCH_META };
       }
     }
     // If query had non-doc topic tokens alongside docHints and ONLY pdf_name matched without pdfSummary or any topic match,
@@ -2320,7 +2327,7 @@ export function evaluatePreparedLegalRow(
       nonPdfOnlyTopicHits === 0 &&
       !matchedIn.pdfSummary
     ) {
-      return { matched: false, score: 0, matchMeta: emptyMeta };
+      return { matched: false, score: 0, matchMeta: EMPTY_LEGAL_ROW_MATCH_META };
     }
   }
 
@@ -3087,7 +3094,8 @@ export function searchLegalRowsWithFallback(
     0
   );
   const needPhoneticRetry =
-    scored.length === 0 || (uniqueReqCount >= 2 && maxMatchedKeywords < uniqueReqCount);
+    scored.length === 0 ||
+    (uniqueReqCount >= 2 && maxMatchedKeywords < Math.min(2, uniqueReqCount));
 
   if (needPhoneticRetry) {
     const fallbackPrepared = buildDevanagariPhoneticFallbackQuery(prepared);
