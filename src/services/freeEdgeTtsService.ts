@@ -110,7 +110,7 @@ export async function generateFreeMaleNepaliTts(
     };
   }
 
-  const workPromise = (async (): Promise<CachedAudioEntry> => {
+  const synthesizeOnce = async (): Promise<CachedAudioEntry> => {
     const tts = new MsEdgeTTS({
       connectionTimeoutMs: 7000,
       synthesisTimeoutMs: 12000,
@@ -154,14 +154,12 @@ export async function generateFreeMaleNepaliTts(
         });
       });
 
-      const entry: CachedAudioEntry = {
+      return {
         audioBase64: buf.toString('base64'),
         mimeType: 'audio/mpeg',
         voiceName,
         ts: Date.now(),
       };
-      setCachedFreeTts(cacheKey, entry);
-      return entry;
     } finally {
       try {
         tts.close();
@@ -169,6 +167,20 @@ export async function generateFreeMaleNepaliTts(
         // ignore close cleanup errors
       }
     }
+  };
+
+  const workPromise = (async (): Promise<CachedAudioEntry> => {
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const entry = await synthesizeOnce();
+        setCachedFreeTts(cacheKey, entry);
+        return entry;
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error('Free Nepali TTS synthesis failed');
   })();
 
   freeTtsInFlight.set(cacheKey, workPromise);

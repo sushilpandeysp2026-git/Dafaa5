@@ -7,6 +7,7 @@
 // 5. Zero "Sunya", "dot", "dasmalab", or "asterisk" spoken artifacts.
 
 import type { UpdafaSummaryItem } from '../types.js';
+import type { AnalyzedLegalQuery } from './legalQueryIntent.js';
 
 const ASCII_TO_DEVA_DIGITS: Record<string, string> = {
   '0': '०',
@@ -171,10 +172,108 @@ export function isConstitutionDocument(info: {
   return /संविधान|संबिधान|constitution/i.test(hay);
 }
 
+const NEPALI_BS_MONTHS: Record<string, string> = {
+  '01': 'वैशाख',
+  '02': 'जेठ',
+  '03': 'असार',
+  '04': 'साउन',
+  '05': 'भदौ',
+  '06': 'असोज',
+  '07': 'कात्तिक',
+  '08': 'मंसिर',
+  '09': 'पुस',
+  '10': 'माघ',
+  '11': 'फागुन',
+  '12': 'चैत',
+};
+
+const PAREN_AMENDMENT_OR_DATE_RE =
+  /\(\s*(?:[^)]*(?:संशोधन|संसोधन|संस्करण|प्रयोजन|आयोग\s*प्रयोजन|[12०-२][0-9०-९]{3})[^)]*)\)/gi;
+
+/**
+ * Extracts trailing/parenthesized BS publication date (e.g. "२०५७-०३-०७") and
+ * optional bracketed amendment note (e.g. "आठौँ संसोधन २०५६") from a PDF filename or metadata.
+ */
+export function extractPdfPublicationDate(
+  rawPdfName: string,
+  meta?: { issueDateBs?: string; amendmentLabel?: string }
+): { issueDateBs: string; amendmentNote: string } {
+  let issueDateBs = String(meta?.issueDateBs || '').trim();
+  let amendmentNote = String(meta?.amendmentLabel || '').trim();
+
+  const raw = String(rawPdfName || '').trim();
+  const base = (raw.includes('/') ? raw.split('/').pop() || raw : raw)
+    .replace(/(?:\.pdf)+$/gi, '')
+    .trim();
+
+  if (!issueDateBs && base) {
+    const fullDateMatches = base.match(
+      /[12०-२][0-9०-९]{3}\s*[-–/]\s*[0-9०-९]{1,2}\s*[-–/]\s*[0-9०-९]{1,2}/g
+    );
+    if (fullDateMatches && fullDateMatches.length > 0) {
+      issueDateBs = convertAsciiDigitsToDevanagari(
+        fullDateMatches[fullDateMatches.length - 1].replace(/[–/]/g, '-').replace(/\s+/g, '')
+      );
+    } else {
+      const afterParenYear = base.match(/\)\s*,\s*([12०-२][0-9०-९]{3})\s*$/);
+      if (afterParenYear && afterParenYear[1]) {
+        issueDateBs = convertAsciiDigitsToDevanagari(afterParenYear[1]);
+      } else {
+        const trailingCommaYear = base.match(/,\s*([12०-२][0-9०-९]{3})\s*$/);
+        if (trailingCommaYear && trailingCommaYear[1]) {
+          issueDateBs = convertAsciiDigitsToDevanagari(trailingCommaYear[1]);
+        }
+      }
+    }
+  }
+
+  if (!amendmentNote && base) {
+    const bracketMatches = Array.from(base.matchAll(/\(([^)]+)\)/g))
+      .map(m => m[1].trim())
+      .filter(
+        b =>
+          /(?:संशोधन|संसोधन|संस्करण|प्रयोजन)/i.test(b) &&
+          !/^[12०-२][0-9०-९]{3}(?:[-–/][0-9०-९]{1,2}){2}$/.test(b)
+      );
+    if (bracketMatches.length > 0) {
+      amendmentNote = bracketMatches.join(', ').replace(/\s+/g, ' ').trim();
+    }
+  }
+
+  return { issueDateBs, amendmentNote };
+}
+
+/**
+ * Formats a BS date string like "२०५७-०३-०७" into natural spoken Nepali:
+ * "२०५७ साल असार ७ गते" (never reads dashes or leading zeros as "शून्य").
+ */
+export function formatBsDateForSpeech(bsDate: string): string {
+  const clean = String(bsDate || '').trim();
+  if (!clean) return '';
+  const ascii = convertDevaDigitsToAscii(clean);
+  const m = ascii.match(/^([12]\d{3})[-–/](\d{1,2})[-–/](\d{1,2})$/);
+  if (m) {
+    const yr = convertAsciiDigitsToDevanagari(m[1]);
+    const moKey = m[2].padStart(2, '0');
+    const monthName = NEPALI_BS_MONTHS[moKey];
+    const day = convertAsciiDigitsToDevanagari(String(parseInt(m[3], 10)));
+    if (monthName) {
+      return `${yr} साल ${monthName} ${day} गते`;
+    }
+    return `${yr} साल ${convertAsciiDigitsToDevanagari(String(parseInt(m[2], 10)))} महिना ${day} गते`;
+  }
+  const yOnly = ascii.match(/^([12]\d{3})$/);
+  if (yOnly) {
+    return `${convertAsciiDigitsToDevanagari(yOnly[1])} साल`;
+  }
+  return convertAsciiDigitsToDevanagari(clean);
+}
+
 /**
  * Cleans a PDF filename for natural spoken citation:
  * - Removes leading list numbering (e.g. "१.१. ", "१२.८. ", "संगालो-९ - ")
- * - Removes trailing/parenthesized issue/amendment dates (e.g. "(२०७२-०६-०३)", ", २०७५-०५-०१", ", २०८१")
+ * - Removes parenthetical amendment/edition/purpose/date labels (e.g. "(आठौँ संसोधन २०५६)", "(तेस्रो संसोधन२०५८)", "(एक्काइसौ संसोधन)", "(भुमि आयोग प्रयोजन)", "(२०७२-०६-०३)")
+ * - Removes trailing issue/publication dates (e.g. ", २०५७-०३-०७", ", २०८३-०२-११", "२०८३-०३-०२", ",२०४०") while keeping enactment years (e.g. "२०१९", "२०२१")
  * - Removes ".pdf" / ".pdf.pdf" extensions
  */
 export function cleanPdfTitleForSpeech(rawPdfName: string): string {
@@ -184,7 +283,13 @@ export function cleanPdfTitleForSpeech(rawPdfName: string): string {
     name = name.split('/').pop() || name;
   }
   name = name.replace(/(?:\.pdf)+$/gi, '').trim();
-  name = name.replace(/^[•\*\-\s]*(?:संगालो[-\s]*[०-९\d]+\s*[-–:]\s*|[०-९\d]+(?:\.[०-९\d]+)*\.?\s*)/i, '');
+  name = name.replace(
+    /^[•\*\-\s]*(?:संगालो[-\s]*[०-९\d]+\s*[-–:]\s*|[०-९\d]+(?:\.[०-९\d]+)*\.?\s*)/i,
+    ''
+  );
+  // Remove parenthetical amendment/edition/purpose/date notes anywhere in the filename (preserving short technical acronyms like "(UAV)")
+  name = name.replace(PAREN_AMENDMENT_OR_DATE_RE, ' ');
+  // Remove trailing full dates (with or without comma/parentheses/spaces before date)
   name = name.replace(
     /[\s,]*\(\s*[12०-२][0-9०-९]{3}(?:\s*[-–/]\s*[0-9०-९]{1,2}\s*[-–/]\s*[0-9०-९]{1,2})?\s*\)\s*$/g,
     ''
@@ -193,15 +298,34 @@ export function cleanPdfTitleForSpeech(rawPdfName: string): string {
     /[\s,]*[12०-२][0-9०-९]{3}\s*[-–/]\s*[0-9०-९]{1,2}\s*[-–/]\s*[0-9०-९]{1,2}\s*$/g,
     ''
   );
+  // Preserve enactment year attached via comma on statutes/rules (e.g. "निजामती सेवा नियमावली, २०५०") before removing standalone trailing publication years
+  name = name.replace(
+    /(ऐन|संहिता|नियमावली|नियमहरू|नियमहरु)\s*,\s*([12०-२][0-9०-९]{3})\s*$/g,
+    '$1 $2'
+  );
+  // Remove trailing comma + standalone year attached after non-statute titles (e.g. "नेपाली बृहत् शब्दकोश, २०४०")
   name = name.replace(/,\s*[12०-२][0-9०-९]{3}\s*$/g, '');
   name = name.replace(/(?:\.pdf)+$/gi, '').trim();
+  // Polish common filename spelling typos for crisp pronunciation
+  name = name
+    .replace(/संबिधान/g, 'संविधान')
+    .replace(/भुमि/g, 'भूमि')
+    .replace(/सम्बन्धि/g, 'सम्बन्धी')
+    .replace(/अनसुूची/g, 'अनुसूची')
+    .replace(/निदेशिका/g, 'निर्देशिका')
+    .replace(/नियमहरु/g, 'नियमहरू')
+    .replace(/,\s*को\b/g, ' को')
+    .replace(/\s+/g, ' ');
   return name.replace(/[,\s]+$/, '').trim();
 }
 
 /**
- * Strips technical document metadata headers, trailing PDF dates, and citation preambles before speaking.
+ * Strips technical document metadata headers, trailing PDF dates, parenthetical amendments, and citation preambles before speaking.
  */
-export function stripPreambleForSpeech(rawText: string): string {
+export function stripPreambleForSpeech(
+  rawText: string,
+  options?: { preserveDates?: boolean }
+): string {
   if (!rawText) return '';
   let cleaned = String(rawText).trim();
 
@@ -232,18 +356,22 @@ export function stripPreambleForSpeech(rawText: string): string {
     ''
   );
 
-  cleaned = cleaned.replace(
-    /[\s,]*\(\s*[12०-२][0-9०-९]{3}(?:\s*[-–/]\s*[0-9०-९]{1,2}\s*[-–/]\s*[0-9०-९]{1,2})?\s*\)(?=\s*(?:\.pdf|\*\*|\(|$|\s))/gi,
-    ' '
-  );
-  cleaned = cleaned.replace(
-    /(?:,\s*|\s+)[12०-२][0-9०-९]{3}\s*[-–/]\s*[0-9०-९]{1,2}\s*[-–/]\s*[0-9०-९]{1,2}(?=\s*(?:\.pdf|\*\*|\(|[,।]|$))/gi,
-    ' '
-  );
-  cleaned = cleaned.replace(
-    /,\s*[12०-२][0-9०-९]{3}(?=\s*\.pdf)/gi,
-    ''
-  );
+  if (!options?.preserveDates) {
+    // Strip parenthetical amendment/purpose notes inside spoken legal titles
+    cleaned = cleaned.replace(PAREN_AMENDMENT_OR_DATE_RE, ' ');
+    cleaned = cleaned.replace(
+      /[\s,]*\(\s*[12०-२][0-9०-९]{3}(?:\s*[-–/]\s*[0-9०-९]{1,2}\s*[-–/]\s*[0-9०-९]{1,2})?\s*\)(?=\s*(?:\.pdf|\*\*|\(|$|\s))/gi,
+      ' '
+    );
+    cleaned = cleaned.replace(
+      /(?:,\s*|\s+)[12०-२][0-9०-९]{3}\s*[-–/]\s*[0-9०-९]{1,2}\s*[-–/]\s*[0-9०-९]{1,2}(?=\s*(?:\.pdf|\*\*|\(|[,।]|$))/gi,
+      ' '
+    );
+    cleaned = cleaned.replace(
+      /,\s*[12०-२][0-9०-९]{3}(?=\s*\.pdf)/gi,
+      ''
+    );
+  }
 
   cleaned = cleaned.replace(/\(\s*पृ[\\.०]*\s*[०-९\d]+\s*\)/gi, ' ');
   cleaned = cleaned.replace(/\(\s*पृष्ठ\s*[०-९\d]+\s*\)/gi, ' ');
@@ -255,12 +383,13 @@ export function stripPreambleForSpeech(rawText: string): string {
 /**
  * Cleans any text into crystal-clear, fluent spoken Nepali.
  * Guarantees ZERO "Sunya", "dot", "dasmalab", or "asterisk" pronunciations,
- * no PDF trailing dates, proper धारा (Constitution) vs दफा (other laws) wording,
+ * no PDF trailing dates or parenthetical amendments (unless preserveDates=true),
+ * proper धारा (Constitution) vs दफा (other laws) wording,
  * and ZERO repeated sentences/sections after saying धारा / उपधारा / दफा / उपदफा.
  */
 export function cleanSpokenNepali(
   rawText: string,
-  options?: { isConstitution?: boolean }
+  options?: { isConstitution?: boolean; preserveDates?: boolean }
 ): string {
   if (!rawText) return '';
 
@@ -273,7 +402,7 @@ export function cleanSpokenNepali(
   const unitLabel = inferredConstitution ? 'धारा' : 'दफा';
   const subUnitLabel = inferredConstitution ? 'उपधारा' : 'उपदफा';
 
-  let text = stripPreambleForSpeech(String(rawText));
+  let text = stripPreambleForSpeech(String(rawText), { preserveDates: options?.preserveDates });
 
   // 1. Remove raw URLs, HTML tags, and code blocks completely
   text = text.replace(/https?:\/\/\S+/gi, ' ');
@@ -297,16 +426,17 @@ export function cleanSpokenNepali(
   text = text.replace(/\b(asterisk|asterisks|bullet|bullet\s*point|dot\s+dot)\b/gi, ' ');
   text = text.replace(/(^|[\s,।])(?:एस्टेरिक|एस्टेरिक्स|बुलेट)(?=$|[\s,।])/gi, ' ');
 
-  // 6. Remove Devanagari abbreviation sign (॰ U+0970) and parenthesized/standalone zero markers like (०) or ०.
-  text = text.replace(/॰/g, ' ');
+  // 6. Defer ॰ laaghab removal until after step 9 abbreviation expansion; strip standalone zero markers like (०) or ०.
   text = text.replace(/\(\s*[०0]\s*\)/g, ' ');
   text = text.replace(/^\s*[०0]\s*[.)\-:]\s+/gm, ' ');
 
-  // 7. Strip any PDF title-attached dates ("ऐन २०५९, २०८१-१२-०३") and format remaining body dates cleanly
-  text = text.replace(
-    /((?:संविधान|संबिधान|ऐन|नियमहरू|नियमावली|निर्देशिका|कार्यविधि|अध्यादेश|आदेश|मापदण्ड|संगालो|संहिता)[^,\n।]{0,45}?)[,\s]+\(?[12०-२][0-9०-९]{3}\s*[-–/]\s*[0-9०-९]{1,2}\s*[-–/]\s*[0-9०-९]{1,2}\)?/gi,
-    '$1'
-  );
+  // 7. Strip any PDF title-attached dates ("ऐन २०५९, २०८१-१२-०३") unless explicitly preserved
+  if (!options?.preserveDates) {
+    text = text.replace(
+      /((?:संविधान|संबिधान|ऐन|नियमहरू|नियमहरु|नियमावली|निर्देशिका|कार्यविधि|अध्यादेश|आदेश|मापदण्ड|संगालो|संहिता)[^,\n।]{0,45}?)[,\s]+\(?[12०-२][0-9०-९]{3}\s*[-–/]\s*[0-9०-९]{1,2}\s*[-–/]\s*[0-9०-९]{1,2}\)?/gi,
+      '$1'
+    );
+  }
   text = text.replace(
     /([12०-२][0-9०-९]{3})[-–]([01०१][0-9०-९])[-–]([0-3०-३][0-9०-९])/g,
     '$1, $2, $3'
@@ -387,34 +517,58 @@ export function cleanSpokenNepali(
     '$1 $2'
   );
 
-  // 9. Expand Nepali abbreviations using Unicode-safe boundary matching
+  // 9. Expand Nepali abbreviations using strict Unicode boundary + dot/laaghab matching
+  // (never expands substrings of normal words like "आवश्यकतानुसार" -> "आर्थिक वर्ष श्यकतानुसार")
   const PRE = '(^|[\\s,।(\\[\\"\'“‘])';
-  text = text.replace(new RegExp(`${PRE}पृ[\\.०]*\\s*(\\d+|[०-९]+)`, 'gi'), '$1पृष्ठ $2');
-  text = text.replace(new RegExp(`${PRE}पृ[\\.०]+(?=$|[\\s,।)\\]])`, 'gi'), '$1पृष्ठ ');
-  text = text.replace(new RegExp(`${PRE}नं[\\.०]*\\s*(\\d+|[०-९]+)`, 'gi'), '$1नम्बर $2');
-  text = text.replace(new RegExp(`${PRE}नं[\\.०]+(?=$|[\\s,।)\\]])`, 'gi'), '$1नम्बर ');
-  text = text.replace(new RegExp(`${PRE}क्र[\\.०]*\\s*सं[\\.०]+`, 'gi'), '$1क्रम सङ्ख्या ');
-  text = text.replace(new RegExp(`${PRE}द[\\.०]+\\s*(\\d+|[०-९]+)`, 'gi'), `$1${unitLabel} $2`);
-  text = text.replace(new RegExp(`${PRE}दफा[\\.०]+`, 'gi'), `$1${unitLabel} `);
-  text = text.replace(new RegExp(`${PRE}धारा[\\.०]+`, 'gi'), '$1धारा ');
-  text = text.replace(new RegExp(`${PRE}ऐ[\\.०]+`, 'gi'), '$1ऐन ');
-  text = text.replace(new RegExp(`${PRE}वि[\\.०]*\\s*सं[\\.०]*`, 'gi'), '$1विक्रम संवत् ');
-  text = text.replace(new RegExp(`${PRE}ई[\\.०]*\\s*सं[\\.०]*`, 'gi'), '$1इस्वी संवत् ');
-  text = text.replace(new RegExp(`${PRE}आ[\\.०]*\\s*व[\\.०]*`, 'gi'), '$1आर्थिक वर्ष ');
-  text = text.replace(new RegExp(`${PRE}ने[\\.०]*\\s*का[\\.०]*\\s*प[\\.०]*`, 'gi'), '$1नेपाल कानुन पत्रिका ');
-  text = text.replace(new RegExp(`${PRE}प्रा[\\.०]*\\s*लि[\\.०]*`, 'gi'), '$1प्राइभेट लिमिटेड ');
-  text = text.replace(new RegExp(`${PRE}मु[\\.०]*\\s*नं[\\.०]*`, 'gi'), '$1मुद्दा नम्बर ');
-  text = text.replace(new RegExp(`${PRE}फै[\\.०]*\\s*नं[\\.०]*`, 'gi'), '$1फैसला नम्बर ');
-  text = text.replace(new RegExp(`${PRE}अनु[\\.०]+`, 'gi'), '$1अनुसूची ');
-  text = text.replace(new RegExp(`${PRE}न[\\.०]*\\s*पा[\\.०]+`, 'gi'), '$1नगरपालिका ');
-  text = text.replace(new RegExp(`${PRE}गा[\\.०]*\\s*पा[\\.०]+`, 'gi'), '$1गाउँपालिका ');
-  text = text.replace(new RegExp(`${PRE}जि[\\.०]+`, 'gi'), '$1जिल्ला ');
-  text = text.replace(new RegExp(`${PRE}(?:रू|रु)[\\.०]+`, 'gi'), '$1रुपैयाँ ');
-  text = text.replace(new RegExp(`${PRE}प्रा[\\.०]+`, 'gi'), '$1प्रावधान ');
-  text = text.replace(new RegExp(`${PRE}सं[\\.०]+`, 'gi'), '$1संवत् ');
+  const POST = '(?=$|[\\s,।)\\]0-9०-९])';
+  text = text.replace(new RegExp(`${PRE}पृ[\\.०॰]*\\s*(\\d+|[०-९]+)`, 'gi'), '$1पृष्ठ $2');
+  text = text.replace(new RegExp(`${PRE}पृ[\\.०॰]+${POST}`, 'gi'), '$1पृष्ठ ');
+  text = text.replace(new RegExp(`${PRE}नं[\\.०॰]*\\s*(\\d+|[०-९]+)`, 'gi'), '$1नम्बर $2');
+  text = text.replace(new RegExp(`${PRE}नं[\\.०॰]+${POST}`, 'gi'), '$1नम्बर ');
+  text = text.replace(new RegExp(`${PRE}क्र[\\.०॰]*\\s*सं[\\.०॰]+${POST}`, 'gi'), '$1क्रम सङ्ख्या ');
+  text = text.replace(new RegExp(`${PRE}द[\\.०॰]+\\s*(\\d+|[०-९]+)`, 'gi'), `$1${unitLabel} $2`);
+  text = text.replace(new RegExp(`${PRE}दफा[\\.०॰]+${POST}`, 'gi'), `$1${unitLabel} `);
+  text = text.replace(new RegExp(`${PRE}धारा[\\.०॰]+${POST}`, 'gi'), '$1धारा ');
+  text = text.replace(new RegExp(`${PRE}ऐ[\\.०॰]+${POST}`, 'gi'), '$1ऐन ');
+  text = text.replace(
+    new RegExp(`${PRE}(?:वि[\\.०॰]+\\s*सं[\\.०॰]*|वि\\s+सं[\\.०॰]*)${POST}`, 'gi'),
+    '$1विक्रम संवत् '
+  );
+  text = text.replace(
+    new RegExp(`${PRE}(?:ई[\\.०॰]+\\s*सं[\\.०॰]*|ई\\s+सं[\\.०॰]*)${POST}`, 'gi'),
+    '$1इस्वी संवत् '
+  );
+  text = text.replace(
+    new RegExp(`${PRE}(?:आ[\\.०॰]+\\s*व[\\.०॰]*|आ\\s+व[\\.०॰]*)${POST}`, 'gi'),
+    '$1आर्थिक वर्ष '
+  );
+  text = text.replace(
+    new RegExp(`${PRE}ने[\\.०॰]+\\s*का[\\.०॰]+\\s*प[\\.०॰]*${POST}`, 'gi'),
+    '$1नेपाल कानुन पत्रिका '
+  );
+  text = text.replace(
+    new RegExp(`${PRE}(?:प्रा[\\.०॰]+\\s*लि[\\.०॰]*|प्रा\\s+लि[\\.०॰]*)${POST}`, 'gi'),
+    '$1प्राइभेट लिमिटेड '
+  );
+  text = text.replace(
+    new RegExp(`${PRE}(?:मु[\\.०॰]+\\s*नं[\\.०॰]*|मु\\s+नं[\\.०॰]*)${POST}`, 'gi'),
+    '$1मुद्दा नम्बर '
+  );
+  text = text.replace(
+    new RegExp(`${PRE}(?:फै[\\.०॰]+\\s*नं[\\.०॰]*|फै\\s+नं[\\.०॰]*)${POST}`, 'gi'),
+    '$1फैसला नम्बर '
+  );
+  text = text.replace(new RegExp(`${PRE}अनु[\\.०॰]+${POST}`, 'gi'), '$1अनुसूची ');
+  text = text.replace(new RegExp(`${PRE}न[\\.०॰]*\\s*पा[\\.०॰]+${POST}`, 'gi'), '$1नगरपालिका ');
+  text = text.replace(new RegExp(`${PRE}गा[\\.०॰]*\\s*पा[\\.०॰]+${POST}`, 'gi'), '$1गाउँपालिका ');
+  text = text.replace(new RegExp(`${PRE}जि[\\.०॰]+${POST}`, 'gi'), '$1जिल्ला ');
+  text = text.replace(new RegExp(`${PRE}(?:रू|रु)[\\.०॰]+${POST}`, 'gi'), '$1रुपैयाँ ');
+  text = text.replace(new RegExp(`${PRE}प्रा[\\.०॰]+${POST}`, 'gi'), '$1प्रावधान ');
+  text = text.replace(new RegExp(`${PRE}सं[\\.०॰]+${POST}`, 'gi'), '$1संवत् ');
 
-  // Remove any leftover Devanagari word-ending laaghab zero like "का०प०" or "मा०वि०"
-  text = text.replace(/([\u0900-\u0963\u0970-\u097F])०(?=$|[\s,।)0-9०-९])/g, '$1 ');
+  // Remove any leftover Devanagari abbreviation laaghab markers like "का०प०", "मा०वि०", or "॰"
+  text = text.replace(/([\u0900-\u0963\u0971-\u097F])[०॰](?=$|[\s,।)0-9०-९])/g, '$1 ');
+  text = text.replace(/॰/g, ' ');
 
   // 10. Common English tech/legal terms into natural fluent Devanagari
   text = text.replace(/\bPDF\b|\bpdf\b|\bPdf\b/gi, ' ');
@@ -735,3 +889,387 @@ export function buildSectionSpokenNepali(params: {
 
   return cleanSpokenNepali(parts.join(' '), { isConstitution: isConst });
 }
+
+export interface ExtractedDefinitionClause {
+  headTerm: string;
+  fullText: string;
+}
+
+/**
+ * Splits a multi-term Nepali legal definition block (e.g. दफा २ परिभाषा) into
+ * clean individual "`<Term>` भन्नाले ...। (स्पष्टीकरण: ...।)" clauses so asking for
+ * one term's meaning never speaks unrelated terms.
+ */
+export function extractDefinitionClauses(rawBlock: string): ExtractedDefinitionClause[] {
+  const blocks = String(rawBlock || '')
+    .split(/\r?\n+/)
+    .map(b => b.replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+  if (blocks.length === 0) return [];
+
+  const clauses: ExtractedDefinitionClause[] = [];
+  const quoteHeadRe = /[‘“'"]([^’”'"।]{2,70})[’”'"]\s*(?:भन्नाले|भनेको|अभिप्राय)/g;
+
+  for (const src of blocks) {
+    // Match quoted term starts: ‘Term’ भन्नाले | “Term” भन्नाले | 'Term' भन्नाले
+    const quotedStarts: Array<{ index: number; headTerm: string }> = [];
+    for (const m of src.matchAll(quoteHeadRe)) {
+      if (typeof m.index === 'number' && m[1]) {
+        quotedStarts.push({ index: m.index, headTerm: m[1].trim() });
+      }
+    }
+
+    if (quotedStarts.length > 0) {
+      for (let i = 0; i < quotedStarts.length; i++) {
+        const start = quotedStarts[i].index;
+        const end = i + 1 < quotedStarts.length ? quotedStarts[i + 1].index : src.length;
+        const chunk = src.slice(start, end).trim();
+        if (!chunk) continue;
+        // Avoid trailing unclosed next-term quote fragment
+        const cleanedChunk = chunk.replace(/\s*[‘“'"][^’”'"।]{1,60}$/, '').trim();
+        if (cleanedChunk.length >= 18) {
+          clauses.push({
+            headTerm: quotedStarts[i].headTerm,
+            fullText: cleanedChunk,
+          });
+        }
+      }
+      continue;
+    }
+
+    // Fallback for unquoted sentence-by-sentence definitions ("मोही भन्नाले ...")
+    const unquotedSentences = src
+      .split(/(?<=।)\s+/)
+      .map(s => s.trim())
+      .filter(Boolean);
+    for (const sent of unquotedSentences) {
+      const m = sent.match(/^([^।,:]{2,50}?)\s+(?:भन्नाले|भनेको)\s+/);
+      if (m && m[1]) {
+        clauses.push({ headTerm: m[1].trim(), fullText: sent });
+      }
+    }
+  }
+  return clauses;
+}
+
+function foldForMatch(text: string): string {
+  return convertDevaDigitsToAscii(String(text || ''))
+    .replace(/संविधान/g, 'संबिधान')
+    .replace(/भुमि/g, 'भूमि')
+    .replace(/संसोधन/g, 'संशोधन')
+    .replace(/बसोबास(?!ी)/g, 'बसोबासी')
+    .replace(/ी/g, 'ि')
+    .replace(/ू/g, 'ु')
+    .replace(/[शष]/g, 'स')
+    .replace(/व/g, 'ब')
+    .replace(/ण/g, 'न')
+    .replace(/ँ/g, 'ं')
+    .toLowerCase()
+    .replace(/[()[\]{}.,।:;ः'"`“”‘’\-–—/?!|]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function trimCleanlyAtSentenceBoundary(text: string, maxChars: number): string {
+  const clean = String(text || '').trim();
+  if (!clean || clean.length <= maxChars) return clean;
+  const sentences = clean
+    .split(/(?<=।)\s+/)
+    .map(s => s.trim())
+    .filter(Boolean);
+  if (sentences.length > 0) {
+    // Prefer keeping a complete single sentence up to +160 chars over chopping it mid-clause
+    if (sentences[0].length <= maxChars + 160 && sentences[0].endsWith('।')) {
+      let acc = sentences[0];
+      for (let i = 1; i < sentences.length; i++) {
+        if (acc.length + sentences[i].length + 1 <= maxChars) {
+          acc = `${acc} ${sentences[i]}`;
+        } else {
+          break;
+        }
+      }
+      return acc;
+    }
+  }
+  const cut = clean.slice(0, maxChars);
+  const lastSentence = cut.lastIndexOf('।');
+  if (lastSentence >= 120) {
+    return cut.slice(0, lastSentence + 1).trim();
+  }
+  const lastComma = cut.lastIndexOf(',');
+  const lastSpace = cut.lastIndexOf(' ');
+  const snapIdx = lastComma > 120 ? lastComma : lastSpace > 100 ? lastSpace : cut.length;
+  return `${cut.slice(0, snapIdx).replace(/[,\s।]+$/, '')}।`;
+}
+
+/**
+ * Builds a concise, pinpoint spoken + display answer for natural voice/text questions:
+ * - If user asked for a specific उपदफा/उपधारा, isolates ONLY that clause.
+ * - If user asked a definition ("अर्थ/परिभाषा/भनेको के हो"), extracts ONLY the matching term's definition sentence.
+ * - Otherwise picks the Top 1–2 highest-scoring उपदफा or sentences instead of reading 3,000–6,900 chars.
+ */
+export function buildFocusedQuestionSpokenAndDisplay(params: {
+  analyzedQuery: AnalyzedLegalQuery;
+  pdfName?: string;
+  pdfPath?: string;
+  folderName?: string;
+  recordType?: string;
+  sectionId?: string;
+  anusuchiId?: string;
+  titleName?: string;
+  page?: string;
+  isAnusuchi?: boolean;
+  summaryNepali?: string;
+  updafaSummary?: string;
+  updafaItems?: UpdafaSummaryItem[];
+  keyObligations?: string[];
+  maxSpokenChars?: number;
+}): {
+  spokenReply: string;
+  displayDetail: string;
+  selectedLabel: string;
+} {
+  const isConst = isConstitutionDocument({
+    pdfName: params.pdfName,
+    pdfPath: params.pdfPath,
+    folderName: params.folderName,
+    recordType: params.recordType,
+  });
+  const unitWord = isConst ? 'धारा' : 'दफा';
+  const subUnitWord = isConst ? 'उपधारा' : 'उपदफा';
+  const cleanDocTitle = cleanPdfTitleForSpeech(params.pdfName || '');
+  const secId = params.isAnusuchi
+    ? normalizeSpokenSectionId(params.anusuchiId || '', isConst)
+    : normalizeSpokenSectionId(params.sectionId || '', isConst);
+  const cleanTitle = String(params.titleName || '')
+    .replace(/^(?:अनुसूची[\s–-]*[०-९0-9]+[क-ह]?\s*[:.\-–]*\s*|[०-९0-9]+(?:\.[०-९0-9]+)?[क-ह]?\s*[.):ः–-]+\s*)/, '')
+    .trim();
+  const unitCitation = params.isAnusuchi
+    ? secId
+      ? `अनुसूची ${secId}`
+      : 'अनुसूची'
+    : secId
+    ? `${unitWord} ${secId}`
+    : cleanTitle || unitWord;
+  const pageText = convertAsciiDigitsToDevanagari(String(params.page || '1'));
+  const maxChars = Math.max(360, params.maxSpokenChars ?? 620);
+
+  const updafaList = Array.isArray(params.updafaItems) ? params.updafaItems : [];
+  const mainSum = String(params.summaryNepali || '').trim();
+  const updafaSum = String(params.updafaSummary || '').trim();
+  const obligations = Array.isArray(params.keyObligations)
+    ? params.keyObligations.map(x => String(x || '').trim()).filter(Boolean)
+    : [];
+
+  const { analyzedQuery } = params;
+  const subjectFoldedTokens = analyzedQuery.subjectTokens.map(foldForMatch).filter(Boolean);
+  const subjectFoldedPhrase = foldForMatch(analyzedQuery.subjectPhrase);
+  const focusFoldedTokens = analyzedQuery.intentFocusKeywords.map(foldForMatch).filter(Boolean);
+
+  // 1. Explicit sub-section / उपदफा requested (e.g. "दफा ५२ख उपदफा ४")
+  if (analyzedQuery.requestedUpdafaNum && updafaList.length > 0) {
+    const wantNum = convertDevaDigitsToAscii(analyzedQuery.requestedUpdafaNum).toLowerCase();
+    const matchedItems = updafaList.filter(u => {
+      const lbl = convertDevaDigitsToAscii(`${u.label || ''} ${u.title || ''}`).toLowerCase();
+      return (
+        lbl === wantNum ||
+        new RegExp(`(?:^|\\(|\\s)${escapeRegExp(wantNum)}(?:\\)|\\s|$)`).test(lbl)
+      );
+    });
+    if (matchedItems.length > 0) {
+      const picked = matchedItems[0];
+      const lbl = String(picked.label || `${subUnitWord} ${analyzedQuery.requestedUpdafaNum}`)
+        .replace(/[()]/g, '')
+        .trim();
+      const niceLabel = /(?:उपदफा|उपधारा|खण्ड)/i.test(lbl) ? lbl : `${subUnitWord} ${lbl}`;
+      const body = String(picked.summaryNepali || picked.title || mainSum || '').trim();
+      const spokenRaw = `${cleanDocTitle ? `${cleanDocTitle} को ` : ''}${unitCitation}, ${niceLabel} अनुसार, ${body}`;
+      const spokenReply = cleanSpokenNepali(trimCleanlyAtSentenceBoundary(spokenRaw, maxChars + 180), {
+        isConstitution: isConst,
+      });
+      return {
+        spokenReply,
+        displayDetail: `• *${unitCitation}${cleanTitle ? ` — ${cleanTitle}` : ''}* (पृ. ${pageText})\n  - ${niceLabel}: ${body}`,
+        selectedLabel: `${unitCitation} (${niceLabel})`,
+      };
+    }
+  }
+
+  // 2. Definition intent ("अर्थ / परिभाषा / भनेको के हो"): pinpoint ONLY the matching term clause!
+  if (analyzedQuery.intent === 'definition') {
+    const combinedRawBlocks = [
+      ...updafaList.map(u => String(u.summaryNepali || '')),
+      mainSum,
+      updafaSum,
+    ]
+      .filter(Boolean)
+      .join('\n');
+    const extracted = extractDefinitionClauses(combinedRawBlocks);
+
+    if (extracted.length > 0 && subjectFoldedTokens.length > 0) {
+      let bestClause: ExtractedDefinitionClause | null = null;
+      let bestScore = -1;
+
+      for (const cl of extracted) {
+        const headFold = foldForMatch(cl.headTerm);
+        const bodyFold = foldForMatch(cl.fullText);
+        let sc = 0;
+
+        if (subjectFoldedPhrase && headFold === subjectFoldedPhrase) {
+          sc += 650;
+        } else if (subjectFoldedPhrase && headFold.includes(subjectFoldedPhrase)) {
+          sc += 520;
+        }
+
+        let headHits = 0;
+        let bodyHits = 0;
+        for (const tok of subjectFoldedTokens) {
+          if (headFold.includes(tok)) headHits++;
+          else if (bodyFold.includes(tok)) bodyHits++;
+        }
+        if (headHits === subjectFoldedTokens.length) {
+          sc += 600;
+        } else {
+          sc += headHits * 55 + Math.min(20, bodyHits * 10);
+        }
+
+        // Strongly prefer complete self-contained definition sentences over truncated or pure cross-ref snippets
+        const isCompleteDef =
+          /(?:सम्झनु\s*पर्दछ|सम्झनुपर्छ|सम्झनु\s*पर्छ|जनाउँछ|बुझ्नुपर्छ|गर्दछ)/.test(cl.fullText) &&
+          /[।.?!]['"”’)]*$/.test(cl.fullText.trim());
+        if (isCompleteDef) {
+          sc += 120;
+        } else {
+          sc -= 35;
+        }
+
+        if (sc > bestScore) {
+          bestScore = sc;
+          bestClause = cl;
+        }
+      }
+
+      if (bestClause && bestScore >= 60) {
+        let cleanBody = bestClause.fullText.trim();
+        // If clause has a complete sentence followed by a truncated dangling tail without '।', trim cleanly at last '।'
+        if (!/[।.?!]['"”’)]*$/.test(cleanBody)) {
+          const lastEnd = cleanBody.lastIndexOf('।');
+          if (lastEnd >= 40) {
+            cleanBody = cleanBody.slice(0, lastEnd + 1).trim();
+          }
+        }
+        const leadTitle = cleanTitle && !/परिभाषा/.test(cleanTitle) ? ` (${cleanTitle})` : ' (परिभाषा)';
+        const spokenRaw = `${cleanDocTitle ? `${cleanDocTitle} को ` : ''}${unitCitation}${leadTitle} अनुसार, ${cleanBody}`;
+        const spokenReply = cleanSpokenNepali(spokenRaw, { isConstitution: isConst });
+        return {
+          spokenReply,
+          displayDetail: `• *${unitCitation}${cleanTitle ? ` — ${cleanTitle}` : ''}* (पृ. ${pageText})\n  ${cleanBody}`,
+          selectedLabel: `${unitCitation} (${bestClause.headTerm})`,
+        };
+      }
+    }
+  }
+
+  // 3. Multi-updafa selection: pick ONLY the Top 1–2 relevant उपदफाs matching subject + intent
+  const substantiveUpdafas = updafaList.filter(u => {
+    const s = String(u.summaryNepali || '').trim();
+    return s.length > 10;
+  });
+
+  if (substantiveUpdafas.length >= 2) {
+    const scoredUpdafas = substantiveUpdafas.map((u, idx) => {
+      const hayFold = foldForMatch(
+        `${u.label || ''} ${u.title || ''} ${u.summaryNepali || ''} ${(u.obligations || []).join(' ')}`
+      );
+      let sc = 0;
+      if (subjectFoldedPhrase && hayFold.includes(subjectFoldedPhrase)) sc += 75;
+      for (const tok of subjectFoldedTokens) {
+        if (hayFold.includes(tok)) sc += 32;
+      }
+      for (const fTok of focusFoldedTokens) {
+        if (hayFold.includes(fTok)) sc += 22;
+      }
+      if (idx === 0 && sc === 0) sc += 5;
+      return { item: u, idx, score: sc };
+    });
+
+    scoredUpdafas.sort((a, b) => b.score - a.score || a.idx - b.idx);
+    const topPicked = scoredUpdafas
+      .slice(0, 2)
+      .filter((x, i) => i === 0 || x.score >= Math.max(25, scoredUpdafas[0].score * 0.5))
+      .sort((a, b) => a.idx - b.idx);
+
+    const formattedUpdafas = topPicked.map(({ item }) => {
+      const rawLbl = String(item.label || '').replace(/[()]/g, '').trim();
+      const niceLbl =
+        rawLbl && !/मूल\s*प्रावधान/i.test(rawLbl)
+          ? /(?:उपदफा|उपधारा|खण्ड)/i.test(rawLbl)
+            ? rawLbl
+            : `${subUnitWord} ${rawLbl}`
+          : '';
+      const txt = String(item.summaryNepali || '').trim();
+      return niceLbl ? `${niceLbl}: ${txt}` : txt;
+    });
+
+    const leadLine = mainSum
+      ? trimCleanlyAtSentenceBoundary(mainSum, 190)
+      : '';
+    const joinedBody = [leadLine, ...formattedUpdafas].filter(Boolean).join(' । ');
+    const spokenRaw = `${cleanDocTitle ? `${cleanDocTitle} को ` : ''}${unitCitation}${cleanTitle ? `, ${cleanTitle},` : ''} अनुसार: ${joinedBody}`;
+    const trimmedSpoken = trimCleanlyAtSentenceBoundary(spokenRaw, maxChars);
+
+    return {
+      spokenReply: cleanSpokenNepali(trimmedSpoken, { isConstitution: isConst }),
+      displayDetail: `• *${unitCitation}${cleanTitle ? ` — ${cleanTitle}` : ''}* (पृ. ${pageText})\n${formattedUpdafas
+        .map(line => `  - ${line}`)
+        .join('\n')}`,
+      selectedLabel: unitCitation,
+    };
+  }
+
+  // 4. Single-updafa or prose summary: rank sentences by subject + intent and cap cleanly
+  const singleUpdafaBody = substantiveUpdafas[0]?.summaryNepali?.trim() || '';
+  const candidateText = [singleUpdafaBody, mainSum, updafaSum].filter(Boolean).join(' । ');
+  const allSentences = candidateText
+    .split(/(?<=।)\s+/)
+    .map(s => s.trim())
+    .filter(s => s.length >= 12);
+
+  let selectedBody = '';
+  if (allSentences.length > 2 && (subjectFoldedTokens.length > 0 || focusFoldedTokens.length > 0)) {
+    const scoredSents = allSentences.map((s, idx) => {
+      const sf = foldForMatch(s);
+      let sc = 0;
+      if (subjectFoldedPhrase && sf.includes(subjectFoldedPhrase)) sc += 65;
+      for (const tok of subjectFoldedTokens) {
+        if (sf.includes(tok)) sc += 28;
+      }
+      for (const fTok of focusFoldedTokens) {
+        if (sf.includes(fTok)) sc += 20;
+      }
+      if (idx === 0) sc += 10; // keep natural lead sentence slightly weighted
+      return { s, idx, sc };
+    });
+    scoredSents.sort((a, b) => b.sc - a.sc || a.idx - b.idx);
+    const chosen = scoredSents.slice(0, 3).sort((a, b) => a.idx - b.idx);
+    selectedBody = chosen.map(c => c.s).join(' ');
+  } else {
+    selectedBody = candidateText || obligations.slice(0, 2).join('। ');
+  }
+
+  if (!selectedBody) {
+    selectedBody = `${cleanTitle || unitCitation} सम्बन्धी व्यवस्था उल्लेख छ।`;
+  }
+
+  const trimmedBody = trimCleanlyAtSentenceBoundary(selectedBody, maxChars - 80);
+  const spokenRaw = `${cleanDocTitle ? `${cleanDocTitle} को ` : ''}${unitCitation}${cleanTitle ? `, ${cleanTitle},` : ''} अनुसार, ${trimmedBody}`;
+
+  return {
+    spokenReply: cleanSpokenNepali(trimCleanlyAtSentenceBoundary(spokenRaw, maxChars), {
+      isConstitution: isConst,
+    }),
+    displayDetail: `• *${unitCitation}${cleanTitle ? ` — ${cleanTitle}` : ''}* (पृ. ${pageText})\n  ${trimmedBody}`,
+    selectedLabel: unitCitation,
+  };
+}
+

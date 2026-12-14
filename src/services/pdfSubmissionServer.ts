@@ -5,6 +5,7 @@ import { fileURLToPath } from 'url';
 import { PDFDocument } from 'pdf-lib';
 import { validateNepaliSubmissionFilename } from '../utils/pdfUploadValidation.js';
 import { resetLocalPdfIndex } from './pdfResolver.js';
+import { rebuildAndSavePdfVoiceIndex } from './pdfVoiceIndexServer.js';
 import { MASTER_SANGALO_CANDIDATE_PATHS } from '../data/sangaloCatalog.js';
 import {
   ALLOWED_OFFICIAL_LINK_HOSTS,
@@ -925,6 +926,12 @@ export async function reviewPdfSubmissionOnServer(params: {
     }).catch(() => null);
   }
 
+  try {
+    rebuildAndSavePdfVoiceIndex([approvedEntry]);
+  } catch {
+    // non-fatal
+  }
+
   if (existingIdx >= 0) {
     index[existingIdx] = {
       ...index[existingIdx],
@@ -1189,6 +1196,11 @@ export async function importOfficialPdfToRepo(params: {
   await writeRemovedPdfsList(removed);
 
   await markOfficialSourcesSeen([parsedUrl.toString()]).catch(() => null);
+  try {
+    rebuildAndSavePdfVoiceIndex([approvedEntry]);
+  } catch {
+    // non-fatal
+  }
 
   return {
     approvedEntry,
@@ -1705,6 +1717,12 @@ export async function syncGitHubPdfToPortal(params: {
     }).catch(() => null);
   }
 
+  try {
+    rebuildAndSavePdfVoiceIndex([approvedEntry]);
+  } catch {
+    // non-fatal
+  }
+
   return {
     approvedEntry,
     messageNe: `GitHub बाट “${filename}” सफलतापूर्वक पोर्टलमा जोडियो!`,
@@ -1878,6 +1896,12 @@ export async function modifyRepoPdf(params: {
     await writeRemovedPdfsList(removed);
   }
 
+  try {
+    rebuildAndSavePdfVoiceIndex([approvedEntry]);
+  } catch {
+    // non-fatal
+  }
+
   return {
     oldPath,
     approvedEntry,
@@ -1942,6 +1966,12 @@ export async function removeRepoPdf(params: {
       targetType: 'pdf_all',
       pdfPath: targetPath,
     }).catch(() => null);
+  }
+
+  try {
+    rebuildAndSavePdfVoiceIndex();
+  } catch {
+    // non-fatal
   }
 
   return {

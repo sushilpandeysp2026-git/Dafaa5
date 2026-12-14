@@ -69,6 +69,7 @@ export default async function handler(req: any, res: any) {
   const dataPdfHash = fileMd5Short(path.join(dataDir, 'pdfs.json'));
   const pubPdfHash = fileMd5Short(path.join(pubDataDir, 'pdfs.json'));
   const sabdakoshLocal = fs.existsSync(path.join(pubDataDir, 'sabdakosh.json'));
+  const pdfVoiceIndexLocal = fs.existsSync(path.join(pubDataDir, 'pdf_voice_index.json'));
   const pdfsJson = readJsonSafe(path.join(pubDataDir, 'pdfs.json'));
 
   const localStatus = {
@@ -84,6 +85,7 @@ export default async function handler(req: any, res: any) {
       Boolean(dataSumHash && pubSumHash && dataSumHash === pubSumHash) &&
       (!dataPdfHash || dataPdfHash === pubPdfHash),
     sabdakoshLocalPresent: sabdakoshLocal,
+    pdfVoiceIndexPresent: pdfVoiceIndexLocal,
   };
 
   // Turso live count check (never fails the entire endpoint if unset or offline)

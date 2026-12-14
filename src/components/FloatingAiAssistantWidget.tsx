@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { flushSync } from 'react-dom';
 import {
   MessageSquareText,
@@ -56,6 +56,7 @@ import {
 import {
   getSemanticBrainStatus,
   subscribeSemanticBrainStatus,
+  triggerAiPreloadNow,
   type SemanticBrainStatus,
 } from '../utils/localSemanticBrain';
 import {
@@ -63,6 +64,7 @@ import {
   getStoredVoiceMemory,
   recordVoiceInteraction,
 } from '../utils/voiceMemory';
+import { loadFolderPdfRegistry } from '../utils/nepaliPhoneticMatch';
 
 export interface MatchedVoiceDocRef {
   pdfPath: string;
@@ -101,6 +103,8 @@ export interface VoiceActionPayload {
   matchedPage?: string;
   matchedRow?: LegalRow;
   matchedDocs?: MatchedVoiceDocRef[];
+  searchScopeLabel?: string;
+  searchScopeTier?: 1 | 2 | 3 | 4;
 }
 
 interface FloatingAiAssistantWidgetProps {
@@ -116,6 +120,10 @@ interface FloatingAiAssistantWidgetProps {
 }
 
 const STORAGE_KEY = 'nepal_legal_floating_ai_pos_v2';
+
+// Remembers within the browser session ONLY if /api/free-tts route is absent (404/405 on static CDN)
+// so offline/static builds fall back immediately without disabling SagarNeural on transient slow responses.
+let freeTtsRouteMissingInDeployment = false;
 
 function cleanRawErrorText(raw: string, fallback = 'आवाज प्रशोधनमा समस्या आयो।'): string {
   if (!raw) return fallback;
@@ -143,6 +151,29 @@ function cleanRawErrorText(raw: string, fallback = 'आवाज प्रशो
   return trimmed;
 }
 
+function renderFormattedVoiceReply(text: string): React.ReactNode {
+  if (!text) return null;
+  const lines = text.split('\n');
+  return lines.map((line, lineIdx) => {
+    const parts = line.split(/(\*\*[^*]+\*\*)/g);
+    return (
+      <React.Fragment key={lineIdx}>
+        {parts.map((part, partIdx) => {
+          if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
+            return (
+              <strong key={partIdx} className="font-bold text-amber-200">
+                {part.slice(2, -2)}
+              </strong>
+            );
+          }
+          return <React.Fragment key={partIdx}>{part}</React.Fragment>;
+        })}
+        {lineIdx < lines.length - 1 ? <br /> : null}
+      </React.Fragment>
+    );
+  });
+}
+
 export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps> = ({
   onOpenChat,
   isOpen = false,
@@ -162,6 +193,60 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
     return subscribeSemanticBrainStatus(setSemanticBrainStatus);
   }, []);
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const timer = window.setTimeout(() => {
+      triggerAiPreloadNow(false);
+    }, 1000);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, []);
+
+  const [voiceIndexDocs, setVoiceIndexDocs] = useState<DocumentSummary[]>([]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void loadFolderPdfRegistry();
+    void safeFetchJson('/data/pdf_voice_index.json')
+      .then(res => {
+        if (cancelled || !res.ok || !Array.isArray(res.data?.folders)) return;
+        const extraDocs: DocumentSummary[] = [];
+        for (const folder of res.data.folders) {
+          for (const pdf of folder?.pdfs || []) {
+            if (!pdf?.path || !pdf?.filename) continue;
+            extraDocs.push({
+              path: pdf.path,
+              filename: pdf.filename,
+              folderId: pdf.folderId || folder.folderId || '',
+              folderName: pdf.folderName || folder.folderName || '',
+              subfolderId: pdf.subfolderId || '',
+              subfolderName: pdf.subfolderName || '',
+              category: pdf.folderName || folder.folderName || '',
+              size: 0,
+              totalSections: 0,
+              totalSchedules: 0,
+              totalRows: 0,
+            });
+          }
+        }
+        if (!cancelled && extraDocs.length > 0) {
+          setVoiceIndexDocs(extraDocs);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const effectiveVoiceDocuments = useMemo(() => {
+    if (voiceIndexDocs.length === 0) return documents;
+    const seenPaths = new Set(documents.map(d => d.path));
+    const additions = voiceIndexDocs.filter(d => d.path && !seenPaths.has(d.path));
+    return additions.length > 0 ? [...documents, ...additions] : documents;
+  }, [documents, voiceIndexDocs]);
+
   const widgetRef = useRef<HTMLDivElement>(null);
   const quickInputRef = useRef<HTMLInputElement>(null);
   const [position, setPosition] = useState<{ x: number; y: number } | null>(null);
@@ -179,6 +264,7 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
   const [quickTextInput, setQuickTextInput] = useState<string>('');
   const [lastTranscript, setLastTranscript] = useState<string>('');
   const [lastReply, setLastReply] = useState<string>('');
+  const [lastSearchScope, setLastSearchScope] = useState<string>('');
   const [lastMatchedDocs, setLastMatchedDocs] = useState<MatchedVoiceDocRef[]>([]);
   const [lastReplyLang, setLastReplyLang] = useState<'ne' | 'en'>('ne');
   const [lastAudioBase64, setLastAudioBase64] = useState<string>('');
@@ -218,13 +304,6 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
   const lastReplySpeechTextRef = useRef<string>('');
   const lastMatchedDocsRef = useRef<MatchedVoiceDocRef[]>([]);
   const recentCommandRef = useRef<{ text: string; ts: number }>({ text: '', ts: 0 });
-  type SpeculativePrewarmEntry = {
-    transcript: string;
-    payloadPromise: Promise<VoiceActionPayload>;
-    chunk0Key?: string;
-    chunk0Promise?: Promise<string | undefined>;
-  };
-  const speculativePrewarmRef = useRef<SpeculativePrewarmEntry | null>(null);
   const [isTtsPreparing, setIsTtsPreparing] = useState<boolean>(false);
 
   const dragStartRef = useRef<{
@@ -424,10 +503,10 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
       }
 
       // Zero-key voice playback:
-      // 1) If offline, jump immediately to device/browser offline male speechSynthesis
-      // 2) If online, stream free ne-NP-SagarNeural with a crisp 3.2s timeout and seamless offline fallback
+      // 1) If offline or /api/free-tts route is missing (404/405), jump straight to browser speechSynthesis
+      // 2) Otherwise stream free ne-NP-SagarNeural (Nepali Male Pahadi) in compact chunks so Chunk 0 starts fast
       const offlineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
-      if (offlineNow) {
+      if (offlineNow || freeTtsRouteMissingInDeployment) {
         const spokeOffline = speakWithBrowserFallback(clean, lang, {
           voiceStyle,
           onStart: () => setIsSpeaking(true),
@@ -437,6 +516,7 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
         setVoiceStage('');
         setIsTtsPreparing(false);
         if (!spokeOffline) {
+          setIsSpeaking(false);
           setVoiceNotice('यो डिभाइसमा अफलाइन आवाज उपलब्ध छैन।');
         }
         return;
@@ -445,8 +525,9 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
       const selectedVoiceName = 'FREE_SAGAR';
       setIsTtsPreparing(true);
 
-      // Short first chunk (~180 chars) starts playing fast while subsequent chunks prefetch in parallel
-      const chunks = splitSpeechChunksProgressive(clean, 180, 950, 24);
+      // Compact first chunk (~160 chars) + moderate subsequent chunks (~420 chars) keep every
+      // ne-NP-SagarNeural request fast (<3s) even on mobile cellular networks.
+      const chunks = splitSpeechChunksProgressive(clean, 160, 420, 24);
       const makeTtsCacheKey = (chunkText: string) =>
         `${selectedVoiceName}::${lang}::${chunkText}`;
 
@@ -460,25 +541,54 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
             data: { success: true, audioBase64: cachedHit },
           };
         }
-        const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-        const timer = ctrl ? window.setTimeout(() => ctrl.abort(), 3200) : null;
-        try {
-          const resp = await safeFetchJson('/api/free-tts', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            signal: ctrl?.signal,
-            body: JSON.stringify({
-              text: chunkText,
-              language: lang,
-            }),
-          });
-          if (resp.ok && resp.data?.success && resp.data?.audioBase64) {
-            setCachedClientTtsAudio(cKey, String(resp.data.audioBase64));
-          }
-          return resp;
-        } finally {
-          if (timer !== null) window.clearTimeout(timer);
+        if (freeTtsRouteMissingInDeployment) {
+          return { ok: false, status: 404, data: null };
         }
+        for (let attempt = 0; attempt < 2; attempt++) {
+          if (isCancelled()) {
+            return { ok: false, status: 0, data: null };
+          }
+          const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+          const timer = ctrl ? window.setTimeout(() => ctrl.abort(), 11000) : null;
+          try {
+            const res = await fetch('/api/free-tts', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              signal: ctrl?.signal,
+              body: JSON.stringify({
+                text: chunkText,
+                language: lang,
+              }),
+            });
+            if (res.status === 404 || res.status === 405) {
+              freeTtsRouteMissingInDeployment = true;
+              return { ok: false, status: res.status, data: null };
+            }
+            const rawText = await res.text();
+            let parsed: any = null;
+            try {
+              parsed = rawText ? JSON.parse(rawText) : null;
+            } catch {
+              parsed = null;
+            }
+            if (res.ok && parsed?.success && parsed?.audioBase64) {
+              setCachedClientTtsAudio(cKey, String(parsed.audioBase64));
+              return { ok: true, status: res.status, data: parsed };
+            }
+            if (attempt === 0 && !isCancelled()) {
+              continue;
+            }
+            return { ok: false, status: res.status, data: parsed };
+          } catch {
+            if (attempt === 0 && !isCancelled() && !(typeof navigator !== 'undefined' && navigator.onLine === false)) {
+              continue;
+            }
+            return { ok: false, status: 0, data: null };
+          } finally {
+            if (timer !== null) window.clearTimeout(timer);
+          }
+        }
+        return { ok: false, status: 0, data: null };
       };
 
       try {
@@ -502,7 +612,9 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
               onError: () => setIsSpeaking(false),
             });
             setVoiceStage('');
+            setIsTtsPreparing(false);
             if (!usedBrowserVoice) {
+              setIsSpeaking(false);
               setVoiceNotice('अफलाइन आवाज उपलब्ध नभए पनि सारांश स्क्रिनमा देखाइएको छ।');
             }
             return;
@@ -544,8 +656,8 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
           onError: () => setIsSpeaking(false),
         });
         setVoiceStage('');
-        setIsSpeaking(false);
         if (!usedBrowserVoice) {
+          setIsSpeaking(false);
           setVoiceNotice('अफलाइन आवाज प्ले गर्न सकिएन।');
         }
       } finally {
@@ -581,30 +693,19 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
       setVoiceStage('पोर्टल डेटाबेसमा खोज्दैछ...');
 
       try {
-        const spec = speculativePrewarmRef.current;
-        let payload: VoiceActionPayload;
-        if (spec && spec.transcript === cleanTranscript) {
-          payload = await spec.payloadPromise;
-          if (spec.chunk0Promise) {
-            await spec.chunk0Promise.catch(() => undefined);
-          }
-          speculativePrewarmRef.current = null;
-        } else {
-          speculativePrewarmRef.current = null;
-          const baseCtx = getActiveContext ? getActiveContext(cleanTranscript) : {};
-          const ctx = { ...baseCtx, lastMatchedDocs: lastMatchedDocsRef.current };
-          payload = await resolveLocalVoiceCommand({
-            transcript: cleanTranscript,
-            preferredLanguage: preferredLang,
-            kb: {
-              allRows,
-              documents,
-              cachedDafaMap: cachedDafaMap || new Map(),
-              cachedPdfSummaries,
-              activeContext: ctx,
-            },
-          });
-        }
+        const baseCtx = getActiveContext ? getActiveContext(cleanTranscript) : {};
+        const ctx = { ...baseCtx, lastMatchedDocs: lastMatchedDocsRef.current };
+        const payload = await resolveLocalVoiceCommand({
+          transcript: cleanTranscript,
+          preferredLanguage: preferredLang,
+          kb: {
+            allRows,
+            documents: effectiveVoiceDocuments,
+            cachedDafaMap: cachedDafaMap || new Map(),
+            cachedPdfSummaries,
+            activeContext: ctx,
+          },
+        });
 
         const replyLang: 'ne' | 'en' = payload.params?.language === 'en' ? 'en' : 'ne';
         const replyToShow = (payload.displayText || payload.spokenReply || '').trim();
@@ -614,6 +715,7 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
         const nextDocs = Array.isArray(payload.matchedDocs) ? payload.matchedDocs : [];
         lastMatchedDocsRef.current = nextDocs;
         setLastMatchedDocs(nextDocs);
+        setLastSearchScope(payload.searchScopeLabel || '');
 
         setLastReply(replyToShow);
         setLastReplyLang(replyLang);
@@ -649,7 +751,7 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
       allRows,
       cachedDafaMap,
       cachedPdfSummaries,
-      documents,
+      effectiveVoiceDocuments,
       getActiveContext,
       onExecuteVoiceAction,
       preferredLang,
@@ -696,95 +798,25 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
       return;
     }
 
-    speculativePrewarmRef.current = null;
     setIsListening(true);
     setVoiceStage(
       preferredLang === 'en'
-        ? 'Listening (holds 3s after speech -> plays)...'
-        : 'मोबाइलमा सुन्दैछ — बोलिसकेपछि ३ सेकेन्डमा तुरुन्त बज्नेछ...'
+        ? 'Listening continuously (4.5s pause or Send -> answers)...'
+        : 'निरन्तर सुन्दैछ — पूरा प्रश्न बोल्नुहोस् (४.५ सेकेन्ड रोकिँदा वा Send थिच्दा उत्तर बज्नेछ)...'
     );
-
-    const startSpeculativeWarmup = (previewText: string) => {
-      const clean = previewText.trim();
-      if (!clean || !voiceReplyEnabled) return;
-      if (speculativePrewarmRef.current?.transcript === clean) return;
-
-      const baseCtx = getActiveContext ? getActiveContext(clean) : {};
-      const ctx = { ...baseCtx, lastMatchedDocs: lastMatchedDocsRef.current };
-      const payloadPromise = resolveLocalVoiceCommand({
-        transcript: clean,
-        preferredLanguage: preferredLang,
-        kb: {
-          allRows,
-          documents,
-          cachedDafaMap: cachedDafaMap || new Map(),
-          cachedPdfSummaries,
-          activeContext: ctx,
-        },
-      });
-
-      const entry: SpeculativePrewarmEntry = {
-        transcript: clean,
-        payloadPromise,
-      };
-      speculativePrewarmRef.current = entry;
-
-      const useFreeWarmup = true; // Always warm up free male neural TTS ne-NP-SagarNeural (0 cost)
-
-      entry.chunk0Promise = payloadPromise
-        .then(async payload => {
-          if (speculativePrewarmRef.current?.transcript !== clean) return undefined;
-          const replyLang: 'ne' | 'en' = payload.params?.language === 'en' ? 'en' : 'ne';
-          const replyToSpeak = (payload.spokenReply || payload.displayText || '').trim();
-          const cleaned = cleanSpokenNepali(replyToSpeak, {
-            isConstitution: isConstitutionDocument({
-              pdfName: payload.matchedPdfName,
-              textSample: replyToSpeak,
-            }),
-          });
-          if (!cleaned) return undefined;
-          const chunks = splitSpeechChunksProgressive(cleaned, 180, 950, 24);
-          if (!chunks[0]) return undefined;
-          if (typeof navigator !== 'undefined' && navigator.onLine === false) return undefined;
-          const cKey = `FREE_SAGAR::${replyLang}::${chunks[0]}`;
-          entry.chunk0Key = cKey;
-          const existing = getCachedClientTtsAudio(cKey);
-          if (existing) return existing;
-          const resp = await safeFetchJson('/api/free-tts', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              text: chunks[0],
-              language: replyLang,
-            }),
-          });
-          if (resp.ok && resp.data?.success && resp.data?.audioBase64) {
-            const b64 = String(resp.data.audioBase64);
-            setCachedClientTtsAudio(cKey, b64);
-            return b64;
-          }
-          return undefined;
-        })
-        .catch(() => undefined);
-    };
 
     speechSessionRef.current = startBrowserSpeechRecognition({
       preferredLang,
-      silenceHoldMs: 3000,
+      silenceHoldMs: 4500,
+      maxDurationMs: 60000,
       onStart: () => {
         markMicPermissionGranted();
       },
       onInterim: preview => {
         setInterimTranscript(preview);
-        if (speculativePrewarmRef.current && speculativePrewarmRef.current.transcript !== preview.trim()) {
-          speculativePrewarmRef.current = null;
-        }
       },
       onHoldCountdown: remSec => {
-        setVoiceStage(`बोली सकियो — ${remSec} सेकेन्डमा बज्दैछ...`);
-      },
-      onEarlyPreviewStable: preview => {
-        startSpeculativeWarmup(preview);
+        setVoiceStage(`बोली सकियो — ${remSec} सेकेन्डमा उत्तर बज्दैछ (वा तुरुन्त Send थिच्नुहोस्)...`);
       },
       onFinal: transcript => {
         speechSessionRef.current = null;
@@ -794,7 +826,6 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
       },
       onError: errMsg => {
         speechSessionRef.current = null;
-        speculativePrewarmRef.current = null;
         setIsListening(false);
         setInterimTranscript('');
         setVoiceStage('');
@@ -809,15 +840,9 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
       },
     });
   }, [
-    allRows,
-    cachedDafaMap,
-    cachedPdfSummaries,
-    documents,
     focusQuickTypeFallback,
-    getActiveContext,
     handleLocalTranscriptCommand,
     preferredLang,
-    voiceReplyEnabled,
   ]);
 
   const startVoiceRecording = useCallback(async (e?: React.MouseEvent | React.PointerEvent) => {
@@ -830,6 +855,9 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
     }
 
     if (isProcessing) return;
+
+    // Force AI Brain preload when user taps mic even if previously deferred on 2G/Save-Data
+    triggerAiPreloadNow(true);
 
     // Hardcoded: fire getUserMedia({ audio: true }) synchronously as the very first action
     // inside the mic button click handler (0ms delay), then immediately release tracks & launch Web Speech API.
@@ -937,6 +965,7 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
       setVoiceStage('');
       setInterimTranscript('');
     }
+    triggerAiPreloadNow(true);
     unlockVoiceAudioPlayback();
     stopAudioPlayback();
     setQuickTextInput('');
@@ -1105,12 +1134,28 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
 
           {/* 100% Local Browser AI + Speech Status Strip */}
           <div className="flex items-center justify-between gap-2 text-[10px] px-1">
-            <span className="inline-flex items-center gap-1 text-emerald-300 font-semibold truncate">
-              <CheckCircle2 className="w-3 h-3 shrink-0" />
+            <span
+              className={`inline-flex items-center gap-1 font-semibold truncate ${
+                semanticBrainStatus === 'ready'
+                  ? 'text-emerald-300'
+                  : semanticBrainStatus === 'preloading' || semanticBrainStatus === 'indexing'
+                  ? 'text-amber-300'
+                  : 'text-sky-300'
+              }`}
+            >
+              {semanticBrainStatus === 'preloading' || semanticBrainStatus === 'indexing' ? (
+                <Loader2 className="w-3 h-3 shrink-0 animate-spin" />
+              ) : (
+                <CheckCircle2 className="w-3 h-3 shrink-0" />
+              )}
               <span className="truncate">
-                {semanticBrainStatus === 'ready'
-                  ? 'स्थानीय AI खोज तयार · पहाडी पुरुष आवाज'
-                  : '१००% स्थानीय आवाज र स्मार्ट खोज (Key बिना)'}
+                {semanticBrainStatus === 'preloading'
+                  ? 'AI Brain डाउनलोड हुँदैछ...'
+                  : semanticBrainStatus === 'indexing'
+                  ? 'डेटा इन्डेक्स हुँदैछ...'
+                  : semanticBrainStatus === 'ready'
+                  ? 'AI Brain तयार छ (50ms)'
+                  : 'स्मार्ट BM25 स्थानीय खोज सक्रिय'}
               </span>
             </span>
           </div>
@@ -1141,27 +1186,51 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
           </div>
 
           {isListening && (
-            <div className="space-y-1.5 bg-rose-950/70 border border-rose-500/40 rounded-lg px-2.5 py-2">
-              <div className="flex items-center justify-between gap-2">
+            <div className="space-y-2 bg-rose-950/75 border border-rose-500/50 rounded-lg px-2.5 py-2">
+              <div className="flex items-start justify-between gap-2">
                 <div className="flex items-center gap-2 min-w-0">
-                  <span className="w-2.5 h-2.5 rounded-full bg-rose-500 animate-ping shrink-0" />
+                  <span className="w-2.5 h-2.5 rounded-full bg-rose-500 animate-ping shrink-0 mt-0.5" />
                   <div className="min-w-0">
-                    <div className="font-semibold text-rose-200 truncate">{voiceStage}</div>
+                    <div className="font-semibold text-rose-200 leading-snug text-[11px]">
+                      {voiceStage}
+                    </div>
                   </div>
                 </div>
                 <button
                   type="button"
-                  onClick={() => stopVoiceRecording()}
-                  className="px-2 py-1 rounded-md bg-rose-600 hover:bg-rose-500 text-white font-bold text-[11px] shrink-0 cursor-pointer"
+                  onClick={() => {
+                    speechSessionRef.current?.abort();
+                    speechSessionRef.current = null;
+                    setIsListening(false);
+                    setInterimTranscript('');
+                    setVoiceStage('');
+                  }}
+                  className="p-1 rounded text-rose-300 hover:text-white hover:bg-rose-900/70 shrink-0 cursor-pointer"
+                  title="रद्द गर्नुहोस्"
+                  aria-label="रद्द गर्नुहोस्"
                 >
-                  रोक्नुहोस्
+                  <X className="w-3.5 h-3.5" />
                 </button>
               </div>
-              {interimTranscript && (
-                <div className="text-[11px] text-amber-200 bg-slate-900/70 rounded px-2 py-1">
-                  “{interimTranscript}”
-                </div>
-              )}
+              <div
+                data-no-drag="true"
+                style={{ touchAction: 'pan-y' }}
+                className="text-[11.5px] text-amber-200 bg-slate-900/80 border border-slate-700/80 rounded-md px-2.5 py-1.5 max-h-28 overflow-y-auto select-text leading-relaxed break-words"
+              >
+                {interimTranscript
+                  ? `“${interimTranscript}”`
+                  : 'बोल्न सुरु गर्नुहोस् — लामो वा धेरै भाग भएको प्रश्न पनि बीचमै काटिँदैन...'}
+              </div>
+              <div className="flex items-center justify-end gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => stopVoiceRecording()}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[11px] shadow cursor-pointer"
+                >
+                  <Send className="w-3 h-3" />
+                  <span>पूरा भयो / उत्तर सुन्नुहोस् (Send)</span>
+                </button>
+              </div>
             </div>
           )}
 
@@ -1213,12 +1282,19 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
 
           {lastReply && (
             <div className="bg-indigo-950/50 rounded-lg px-2.5 py-2 border border-indigo-500/30 space-y-2">
+              {lastSearchScope && (
+                <div className="flex items-center justify-between gap-1.5 border-b border-indigo-500/20 pb-1">
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-800/90 border border-indigo-400/30 text-[10px] font-semibold text-sky-200 max-w-full truncate">
+                    <span>खोज क्षेत्र: {lastSearchScope}</span>
+                  </span>
+                </div>
+              )}
               <div
                 data-no-drag="true"
                 style={{ touchAction: 'pan-y' }}
-                className="text-slate-100 leading-relaxed max-h-40 overflow-y-auto whitespace-pre-wrap select-text"
+                className="text-slate-100 text-[11.5px] leading-relaxed max-h-56 overflow-y-auto select-text break-words"
               >
-                {lastReply}
+                {renderFormattedVoiceReply(lastReply)}
               </div>
               {lastMatchedDocs.length > 0 && (
                 <div className="flex flex-wrap gap-1.5 pt-1" data-no-drag="true">
@@ -1321,7 +1397,7 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
 
           {!isListening && !isProcessing && !lastTranscript && !voiceError && (
             <div className="text-[11px] text-slate-300 leading-relaxed">
-              उदाहरण: “फोल्डर १३ खोल”, “यो PDF पढेर सुनाऊ”, “संविधान धारा २५ खोज”, वा “जग्गा नापजाँच ऐन दफा ३”
+              उदाहरण: “ऐन २०१९ दफा ३”, “नियमावलीमा कित्ताकाट”, “ऐन र नियममा नागरिकता”, वा “सुकुम्बासीले कहाँ निवेदन दिने र शुल्क कति लाग्छ?”
             </div>
           )}
 

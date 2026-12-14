@@ -774,6 +774,7 @@ function mirrorJsonToLocalAndPublic(repoRelPath: string, serializedJson: string)
   if (
     repoRelPath === 'data/summaries.json' ||
     repoRelPath === 'data/pdfs.json' ||
+    repoRelPath === 'data/pdf_voice_index.json' ||
     repoRelPath === 'data/updafa_inventory.json' ||
     repoRelPath === 'data/sabdakosh.json'
   ) {
@@ -1523,7 +1524,7 @@ export async function syncPdfsToGitHub(
 ): Promise<GitHubSyncResult> {
   const all = await readAllSummariesFromTurso({ type: 'metadata' });
   const { repo, branch } = getGitHubDataRepoConfig();
-  return commitJsonFileToGitHub(
+  const pdfsRes = await commitJsonFileToGitHub(
     'data/pdfs.json',
     {
       updatedAt: new Date().toISOString(),
@@ -1535,6 +1536,18 @@ export async function syncPdfsToGitHub(
     },
     commitMessage
   );
+  try {
+    const { rebuildAndSavePdfVoiceIndex } = await import('./pdfVoiceIndexServer.js');
+    const built = rebuildAndSavePdfVoiceIndex(all.pdfMetadata as any[]);
+    await commitJsonFileToGitHub(
+      'data/pdf_voice_index.json',
+      built.index,
+      `Update folder-wise voice PDF index (${built.totalPdfs} PDFs)`
+    ).catch(() => null);
+  } catch {
+    // non-fatal
+  }
+  return pdfsRes;
 }
 
 function coerceIsoTimestamp(val: unknown, fallbackIso: string): string {

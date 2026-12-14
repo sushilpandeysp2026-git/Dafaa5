@@ -25,6 +25,184 @@ export function toAsciiDigits(text: string): string {
   });
 }
 
+const NEPALI_WORD_NUMBER_MAP: Record<string, string> = {
+  // Ordinals -> Digits
+  पहिलो: '1',
+  प्रथम: '1',
+  दोस्रो: '2',
+  दोश्रो: '2',
+  द्वितीय: '2',
+  तेस्रो: '3',
+  तेश्रो: '3',
+  तृतीय: '3',
+  चौथो: '4',
+  पाँचौ: '5',
+  पाँचौँ: '5',
+  पाचौँ: '5',
+  छैठौ: '6',
+  छैठौँ: '6',
+  छैटौ: '6',
+  छैटौँ: '6',
+
+  // Cardinals 1 to 50 (+ common Nepali / Speech-to-Text spelling variants)
+  एक: '1',
+  दुई: '2',
+  दुइ: '2',
+  तीन: '3',
+  तिन: '3',
+  चार: '4',
+  पाँच: '5',
+  पाच: '5',
+  पांच: '5',
+  सात: '7',
+  आठ: '8',
+  नौ: '9',
+  दस: '10',
+  दश: '10',
+  एघार: '11',
+  बाह्र: '12',
+  बार: '12',
+  तेह्र: '13',
+  तेर: '13',
+  चौध: '14',
+  पन्ध्र: '15',
+  पन्द्र: '15',
+  सोह्र: '16',
+  सोर: '16',
+  सत्र: '17',
+  अठार: '18',
+  उन्नाइस: '19',
+  उन्नाईस: '19',
+  उन्नीस: '19',
+  बीस: '20',
+  बिस: '20',
+  एक्काइस: '21',
+  एक्काईस: '21',
+  एकाइस: '21',
+  एकाईस: '21',
+  बाइस: '22',
+  बाईस: '22',
+  तेइस: '23',
+  तेईस: '23',
+  तेहिस: '23',
+  चौबिस: '24',
+  चौबीस: '24',
+  पच्चिस: '25',
+  पच्चीस: '25',
+  पचिस: '25',
+  पचीस: '25',
+  छब्बिस: '26',
+  छब्बीस: '26',
+  सत्ताइस: '27',
+  सत्ताईस: '27',
+  सताइस: '27',
+  अठ्ठाइस: '28',
+  अठ्ठाईस: '28',
+  अठाइस: '28',
+  अठाईस: '28',
+  उनन्तिस: '29',
+  उनन्तीस: '29',
+  उनान्तिस: '29',
+  उनान्तीस: '29',
+  तीस: '30',
+  तिस: '30',
+  एकतीस: '31',
+  एकतिस: '31',
+  एक्तीस: '31',
+  एक्तिस: '31',
+  बत्तीस: '32',
+  बत्तिस: '32',
+  तेत्तीस: '33',
+  तेत्तिस: '33',
+  चौतीस: '34',
+  चौतिस: '34',
+  चौँतीस: '34',
+  चौँतिस: '34',
+  पैंतीस: '35',
+  पैंतिस: '35',
+  पैँतीस: '35',
+  पैँतिस: '35',
+  पैनतीस: '35',
+  छत्तीस: '36',
+  छत्तिस: '36',
+  सैंतीस: '37',
+  सैंतिस: '37',
+  सैँतीस: '37',
+  सैँतिस: '37',
+  अठतीस: '38',
+  अठतिस: '38',
+  अड्तीस: '38',
+  अडतीस: '38',
+  उनन्चालीस: '39',
+  उनन्चालिस: '39',
+  उनान्चालीस: '39',
+  उनान्चालिस: '39',
+  चालीस: '40',
+  चालिस: '40',
+  एकचालीस: '41',
+  एकचालिस: '41',
+  एक्चालीस: '41',
+  एक्चालिस: '41',
+  बयालीस: '42',
+  बयालिस: '42',
+  त्रिचालीस: '43',
+  त्रिचालिस: '43',
+  त्रियालीस: '43',
+  त्रियालिस: '43',
+  तेतालीस: '43',
+  चवालीस: '44',
+  चवालिस: '44',
+  चौवालीस: '44',
+  चौवालिस: '44',
+  पैंतालीस: '45',
+  पैंतालिस: '45',
+  पैँतालीस: '45',
+  पैँतालिस: '45',
+  छयालीस: '46',
+  छयालिस: '46',
+  सच्चालीस: '47',
+  सच्चालिस: '47',
+  सतचालीस: '47',
+  सतचालिस: '47',
+  अठचालीस: '48',
+  अठचालिस: '48',
+  अडचालीस: '48',
+  अडचालिस: '48',
+  उनन्चास: '49',
+  उनान्चास: '49',
+  पचास: '50',
+};
+
+const NEPALI_NUMBER_WORDS_PATTERN = Object.keys(NEPALI_WORD_NUMBER_MAP)
+  .sort((a, b) => b.length - a.length)
+  .join('|');
+
+const NEPALI_UNIT_SIX_RE =
+  /((?:अनुसूची|अनुसुची|परिच्छेद|उपदफा|उपधारा|उपनियम|दफा|धारा|नियम|निर्देशन|बुँदा|बुंदा|पृष्ठ|पेज)\s*(?:नं\.?|नम्बर|न\.?)?\s+)छ(को|का|की|मा|ले|लाई|बाट|सम्म)?(?=$|[\s।,.;:!?()[\]{}'"\-–—])/gu;
+
+const NEPALI_WORD_NUMBER_RE = new RegExp(
+  `(^|[\\s।,.;:!?()[\\]{}'"\\-–—])(${NEPALI_NUMBER_WORDS_PATTERN})(को|का|की|मा|ले|लाई|बाट|सम्म)?(?=$|[\\s।,.;:!?()[\\]{}'"\\-–—])`,
+  'gu'
+);
+
+/**
+ * Converts spoken Nepali number words (एक..पचास + पहिलो/दोस्रो/तेस्रो) into ASCII digits
+ * while guarding "छ" so only section/unit references (e.g. "दफा छ") become "दफा 6" and verb "के छ" stays intact.
+ */
+export function nepaliWordsToDigits(text: string): string {
+  if (!text) return '';
+  let out = text.normalize('NFC');
+  out = out.replace(NEPALI_UNIT_SIX_RE, (_full, prefix, suffix) => {
+    return `${prefix}6${suffix ? ` ${suffix}` : ''}`;
+  });
+  out = out.replace(NEPALI_WORD_NUMBER_RE, (_full, lead, word, suffix) => {
+    const digit = NEPALI_WORD_NUMBER_MAP[word];
+    if (!digit) return _full;
+    return `${lead}${digit}${suffix ? ` ${suffix}` : ''}`;
+  });
+  return out;
+}
+
 /**
  * Canonicalize any Romanized Nepali or English query token so that:
  * - Case differences ("Dafa", "DAFA", "dafa", "Anusuchi", "Nideshika") match identically
@@ -106,6 +284,9 @@ const CANONICAL_ROMAN_ALIASES: Record<string, string> = {
   sambandi: 'सम्बन्धी',
   samandi: 'सम्बन्धी',
   ekaisau: 'एक्काइसौ',
+  ekais: 'एक्काइसौ',
+  dsndidan: 'संशोधन',
+  dsndhidan: 'संशोधन',
   bunda: 'बुँदा',
   buda: 'बुँदा',
   point: 'बुँदा',
@@ -293,6 +474,18 @@ const CANONICAL_ROMAN_ALIASES: Record<string, string> = {
   tayar: 'तयार',
   tayer: 'टायर',
   tyre: 'टायर',
+  arta: 'अर्थ',
+  paribasa: 'परिभाषा',
+  banale: 'भन्नाले',
+  spastikaran: 'स्पष्टीकरण',
+  bitaran: 'वितरण',
+  badne: 'बाँड्ने',
+  prakriya: 'प्रक्रिया',
+  upalabda: 'उपलब्ध',
+  meaning: 'परिभाषा',
+  definition: 'परिभाषा',
+  process: 'प्रक्रिया',
+  punishment: 'सजाय',
 };
 
 function lookupRomanAlias(rawToken: string): string | undefined {
@@ -483,10 +676,11 @@ const NORM_SPELL_MAP: Record<string, string> = {
   मुआवजा: 'मुआब्जा',
   क्षतिपुर्ति: 'क्षतिपूर्ति',
   पुनरवलोकन: 'पुनरावलोकन',
+  बसोबासी: 'बसोबासी',
   बसोबास: 'बसोबासी',
 };
 const NORM_SPELL_RE =
-  /संविधान|भुमि|संसोधन|नागरीक|सम्बन्धि|संबन्धि|संबन्धी|सम्वन्धी|सम्वन्धि|अध्यावधिक|ब्यवस्था|ब्यबस्था|व्यबस्था|कार्याबिधि|कार्यबिधि|प्रकृया|बिभाग|बिबरण|नाप\s+जाँच|कित्ता\s+काट|अंश\s+बण्डा|अनसुूची|दुरूपयोग|मुआवजा|क्षतिपुर्ति|पुनरवलोकन|बसोबास/g;
+  /संविधान|भुमि|संसोधन|नागरीक|सम्बन्धि|संबन्धि|संबन्धी|सम्वन्धी|सम्वन्धि|अध्यावधिक|ब्यवस्था|ब्यबस्था|व्यबस्था|कार्याबिधि|कार्यबिधि|प्रकृया|बिभाग|बिबरण|नाप\s+जाँच|कित्ता\s+काट|अंश\s+बण्डा|अनसुूची|दुरूपयोग|मुआवजा|क्षतिपुर्ति|पुनरवलोकन|बसोबासी|बसोबास/g;
 const NORM_PUNCT_RE = /[()[\]{}.,।:;ः'"`\-–—/?!|]+/g;
 
 export function normalizeSearchText(text: string): string {
@@ -776,7 +970,7 @@ function ensureDpBuf(needed: number): Int32Array {
   return sharedDpBuf;
 }
 
-function damerauDistanceBounded(a: string, b: string, maxDist: number): number {
+export function damerauDistanceBounded(a: string, b: string, maxDist: number): number {
   const la = a.length;
   const lb = b.length;
   if (Math.abs(la - lb) > maxDist) return maxDist + 1;
@@ -974,8 +1168,9 @@ export interface ParsedLegalQuery {
 }
 
 export function parseNaturalLegalQuery(rawQuery: string): ParsedLegalQuery {
-  const asciiRaw = toAsciiDigits((rawQuery || '').normalize('NFC')).trim();
-  const norm = normalizeSearchText(rawQuery);
+  const withDigits = nepaliWordsToDigits((rawQuery || '').normalize('NFC'));
+  const asciiRaw = toAsciiDigits(withDigits).trim();
+  const norm = normalizeSearchText(withDigits);
   if (!norm) {
     return {
       raw: rawQuery,

@@ -34,6 +34,7 @@ function copyRepoDataToPublicPlugin(): Plugin {
     for (const fileName of [
       'summaries.json',
       'pdfs.json',
+      'pdf_voice_index.json',
       'updafa_inventory.json',
       'sabdakosh.json',
       'cleanup-report.json',

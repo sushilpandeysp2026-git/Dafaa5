@@ -775,8 +775,9 @@ function hydrateAllShardsSilentlyInIdle(
 
   idleHydrationActive = true;
   const collected: StoredDafaSummaryRecord[] = [...initialDafas];
-  const BATCH_SIZE = 4;
+  const BATCH_SIZE = 8;
   let cursor = 0;
+  let batchNum = 0;
 
   const processNextBatch = () => {
     if (cursor >= remaining.length) {
@@ -808,13 +809,14 @@ function hydrateAllShardsSilentlyInIdle(
 
     const batch = remaining.slice(cursor, cursor + BATCH_SIZE);
     cursor += BATCH_SIZE;
+    batchNum += 1;
     void Promise.all(batch.map(entry => fetchSingleSummaryShard(entry, manifest.contentHash)))
       .then(results => {
         for (const items of results) {
           if (items.length > 0) collected.push(...items);
         }
-        // Broadcast progressive update partway through so search/summaries fill smoothly without waiting for all 63 shards
-        if (cursor === BATCH_SIZE * 3 || cursor === BATCH_SIZE * 8) {
+        // Broadcast progressive update every 2 batches so search & AI Brain hydrate full legal provisions quickly
+        if (batchNum % 2 === 0 && cursor < remaining.length) {
           try {
             window.dispatchEvent(
               new CustomEvent('nepal_legal_shards_hydrated_v1', {
@@ -825,14 +827,14 @@ function hydrateAllShardsSilentlyInIdle(
             // ignore
           }
         }
-        scheduleIdleTask(processNextBatch, 2000);
+        scheduleIdleTask(processNextBatch, 180);
       })
       .catch(() => {
-        scheduleIdleTask(processNextBatch, 3000);
+        scheduleIdleTask(processNextBatch, 400);
       });
   };
 
-  scheduleIdleTask(processNextBatch, 600);
+  scheduleIdleTask(processNextBatch, 120);
 }
 
 async function probeStaticSnapshotSignature(): Promise<string | null> {
@@ -1423,7 +1425,22 @@ export async function listAllCachedDafaSummaries(options?: {
   );
 
   if (!options?.forceRefresh && hasCached && cachedIdb?.records) {
-    // Always schedule lightweight background static+delta check on startup if signature missing or check interval elapsed
+    // Always verify shard completeness or schedule lightweight background static+delta check
+    void fetchSummaryShardManifest(false).then(manifest => {
+      if (manifest && manifest.totalDafa > 0 && cachedIdb.records.length < Math.floor(manifest.totalDafa * 0.92)) {
+        void idbGet<CachedCollectionPayload<StoredPdfSummaryRecord>>(IDB_PDF_CACHE_KEY)
+          .catch(() => null)
+          .then(pdfIdb => {
+            hydrateAllShardsSilentlyInIdle(
+              manifest,
+              pdfIdb?.records || [],
+              [],
+              cachedIdb.records,
+              new Set<string>()
+            );
+          });
+      }
+    }).catch(() => null);
     if (!isFresh || !snapMeta?.lastStaticCheckAt || Date.now() - snapMeta.lastStaticCheckAt >= DELTA_CHECK_MIN_INTERVAL_MS) {
       scheduleBackgroundDeltaSync({ onDafaUpdate: options?.onBackgroundUpdate });
     }

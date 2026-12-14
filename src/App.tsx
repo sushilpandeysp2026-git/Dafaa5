@@ -101,7 +101,6 @@ import { buildDafaSummaryDocId, findBestDafaRecordForRow } from './utils/summary
 import { buildSectionSpokenNepali } from './utils/cleanSpokenNepali';
 import { groupPortalSearchMatchesByDocument } from './utils/localVoiceAssistant';
 import {
-  getCanonicalLegalRowKey,
   scheduleSilentAiPreload,
   syncRowsWithSemanticBrain,
 } from './utils/localSemanticBrain';
@@ -424,8 +423,8 @@ export default function App() {
   const [currentPdfPage, setCurrentPdfPage] = useState('1');
   const [currentPdfHighlight, setCurrentPdfHighlight] = useState('');
   const [livePdfPage, setLivePdfPage] = useState<number>(1);
-  const [voiceSearchTrigger, setVoiceSearchTrigger] = useState<{ text: string; seq: number } | null>(null);
-  const [highlightedVoiceRow, setHighlightedVoiceRow] = useState<{
+  const [voiceSearchTrigger] = useState<{ text: string; seq: number } | null>(null);
+  const [highlightedVoiceRow] = useState<{
     row: LegalRow;
     key: string;
     seq: number;
@@ -436,9 +435,9 @@ export default function App() {
     assistantReply?: string;
   } | null>(null);
 
-  // Silent background AI brain preload 3s after initial page load (zero UI popup)
+  // Silent background AI brain preload 1s after initial page load (zero UI popup)
   useEffect(() => {
-    return scheduleSilentAiPreload(3000);
+    return scheduleSilentAiPreload(1000);
   }, []);
 
   // Pre-selected document filter when user clicks from Directory
@@ -2093,23 +2092,20 @@ export default function App() {
       }
 
       if (
-        action === 'open_pdf' ||
-        action === 'read_pdf' ||
+        action === 'ask_question' ||
         action === 'search_dafa' ||
-        action === 'ask_question'
+        action === 'explain_current'
       ) {
+        // Voice Q&A and section lookup replies stay cleanly inside the Voice HUD Box
+        // without switching to or highlighting the 10-column master table.
+        return;
+      }
+
+      if (action === 'open_pdf' || action === 'read_pdf') {
         const targetDoc = resolveTargetDoc();
         const targetRow = resolveTargetRow(targetDoc);
 
         if (targetRow) {
-          setHighlightedVoiceRow({
-            row: targetRow,
-            key: getCanonicalLegalRowKey(targetRow),
-            seq: Date.now(),
-          });
-          if (activeTab !== 'all') {
-            switchTab('all');
-          }
           const isSchedule = isAnusuchiRow(targetRow);
           const exactRowPage = isSchedule
             ? targetRow.anusuchi_print_page || targetRow.title_page || matchedPage || '1'
@@ -2133,23 +2129,10 @@ export default function App() {
           if (action !== 'read_pdf' || !pdfViewerOpen || targetDoc.path !== currentPdfPath) {
             handleOpenPdf(targetDoc.path, pg, params?.sectionQuery || '');
           }
-          return;
-        }
-
-        if (action === 'search_dafa') {
-          const searchQ = (
-            params?.sectionQuery ||
-            params?.pdfQuery ||
-            params?.question ||
-            ''
-          ).trim();
-          if (searchQ) {
-            setVoiceSearchTrigger({ text: searchQ, seq: Date.now() });
-          }
         }
       }
     },
-    [documents, allRows, activeTab, pdfViewerOpen, currentPdfPath, switchTab]
+    [documents, allRows, pdfViewerOpen, currentPdfPath, switchTab]
   );
 
   return (
